@@ -1,0 +1,21 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+backend/.env
+
+# generated runs (keep the folder via .gitkeep)
+backend/data/runs/*.json
+backend/data/runs/*.tmp
+
+# Node / frontend
+frontend/node_modules/
+frontend/dist/
+frontend/.env
+frontend/npm_install.log
+
+# logs / OS
+*.log
+.DS_Store

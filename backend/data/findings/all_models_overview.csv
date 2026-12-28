@@ -1,0 +1,5 @@
+model,dir,valid_items,N_mean,f3_top,f3_random,f3_bottom,f3_verdict,x1_rho,x1_jacc,x2_rho,x2_jacc,x9_greedy_sampled_rho,x9_greedy_gold_rho,x8_rho_damage,x8_frac_neg,oracle_keep_dNLL
+Qwen/Qwen3-0.6B,qwen3_0_6b,12,219.4,3.1021,0.95692,0.16722,strong,0.6887,0.7386,0.6638,0.6763,0.7265,0.2781,0.0772,0.417,1.1974
+Qwen/Qwen3-1.7B,qwen3_1_7b,12,219.4,3.8265,1.14889,0.10786,strong,0.7423,0.749,0.7111,0.6523,0.7888,0.2049,0.1558,0.333,1.6263
+google/gemma-3-270m,gemma3_270m,9,280.2,3.21779,1.18764,0.01337,strong,0.7298,0.703,0.6423,0.614,0.7851,0.5629,-0.0161,0.333,0.765
+google/gemma-3-1b-pt,gemma3_1b,9,280.2,3.28596,1.34102,0.04611,strong,0.914,0.881,0.838,0.7156,0.8266,0.7061,-0.1525,0.778,0.8077
