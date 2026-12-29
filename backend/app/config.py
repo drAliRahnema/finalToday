@@ -23,7 +23,8 @@ class Settings(BaseSettings):
         )
 
     app_name: str = "Future-KL Lab"
-    version: str = "1.0.0"
+    version: str = "2.0.0"
+    hf_home: Path = Path("/mnt/cephfs/.cache/huggingface")
     description: str = "Clean-room Future-KL oracle (remove-only) + 25 KV-cache policies"
     data_dir: Path = BACKEND_DIR / "data"
     dataset_path: Path = BACKEND_DIR / "data" / "test_set.jsonl"
@@ -38,7 +39,7 @@ class Settings(BaseSettings):
     max_model_cache: int = 1
     max_prompt_tokens: int = 512
     min_prompt_tokens: int = 8
-    max_m: int = 64
+    max_m: int = 100
     min_frac: float = 0.05
     max_frac: float = 0.8
     max_sink: int = 8

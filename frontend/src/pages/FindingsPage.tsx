@@ -18,13 +18,13 @@ import {
   Card,
   EmptyState,
   ErrorBanner,
-  InfoNote,
   Spinner,
   StatCard,
   cx,
   fmtNum,
 } from '../components/ui';
 import { useApp } from '../context/AppContext';
+import { EvidencePanel } from '../components/EvidencePanel';
 import { api } from '../lib/api';
 import { downloadText } from '../lib/format';
 import type { Findings, Lang } from '../types';
@@ -88,6 +88,22 @@ function fmtCell(key: string, value: string, lang: Lang): string {
 }
 
 export function FindingsPage() {
+  const { t } = useApp();
+  const [open, setOpen] = useState(false);
+  return (
+    <div className="space-y-5">
+      <h1 className="text-xl font-bold">{t('nav_findings')}</h1>
+      <EvidencePanel />
+      <details onToggle={event => setOpen(event.currentTarget.open)} className="rounded-2xl border border-amber-500/30 p-4">
+        <summary className="cursor-pointer text-amber-200 font-semibold">{t('findings_title')}</summary>
+        <p className="text-xs text-slate-300 leading-relaxed mt-2">{t('findings_intro')}</p>
+        {open && <HistoricalFindings />}
+      </details>
+    </div>
+  );
+}
+
+function HistoricalFindings() {
   const { t, lang, palette } = useApp();
   const isFa = lang === 'fa';
   const [data, setData] = useState<Findings | null>(null);
@@ -139,7 +155,7 @@ export function FindingsPage() {
   const kpis = useMemo(() => {
     const f3Strong = overview.filter((r) => r.f3_verdict === 'strong').length;
     const mean = (key: string) => {
-      const vals = overview.map((r) => Number(r[key])).filter((v) => Number.isFinite(v));
+      const vals = overview.filter(r => r[key]?.trim()).map(r => Number(r[key])).filter(Number.isFinite);
       return vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null;
     };
     return {
@@ -166,37 +182,19 @@ export function FindingsPage() {
   const visibleMatrixCols = matrixCols.filter((c) => ['model', 'method', 'spearman', 'kendall', 'recall_at_k', 'jaccard', 'delta_nll', 'kl_remove', 'delta_nll_remove'].includes(c));
   const colsToUse = visibleMatrixCols.length >= 4 ? visibleMatrixCols : matrixCols;
 
+  const report = `> ${t('findings_title')} — ${t('findings_intro')}\n\n${data?.report_markdown ?? ''}`;
   return (
-    <div className="space-y-5">
-      <Card>
-        <div className="flex items-start justify-between gap-4 flex-wrap">
-          <div className="flex items-start gap-3 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-emerald-500/10 border border-emerald-500/30 flex items-center justify-center shrink-0">
-              <Activity className="w-5 h-5 text-emerald-300" />
-            </div>
-            <div>
-              <h1 className="text-base font-bold text-white">{t('findings_title')}</h1>
-              <p className="text-xs text-slate-400 leading-relaxed mt-1 max-w-3xl">{t('findings_intro')}</p>
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <Button size="sm" variant="outline" icon={<RefreshCw className="w-3.5 h-3.5" />} loading={loading} onClick={() => load(true)}>
-              {t('refresh_findings')}
-            </Button>
-            {data?.report_markdown && (
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={<Download className="w-3.5 h-3.5" />}
-                onClick={() => downloadText('futurekl_cleanroom_report_fa.md', data.report_markdown, 'text/markdown')}
-              >
-                {t('export_report')}
-              </Button>
-            )}
-          </div>
-        </div>
-      </Card>
-
+    <div className="space-y-5 mt-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <Button size="sm" variant="outline" icon={<RefreshCw size={14} />} loading={loading} onClick={() => load(true)}>
+          {t('refresh_findings')}
+        </Button>
+        {data?.report_markdown && (
+          <Button size="sm" icon={<Download size={14} />} onClick={() => downloadText('futurekl_historical_fa.md', report, 'text/markdown')}>
+            {t('export_report')}
+          </Button>
+        )}
+      </div>
       {error && <ErrorBanner message={error} onRetry={() => load(true)} retryLabel={t('retry')} />}
       {loading && !data && (
         <Card><Spinner label={t('loading')} /></Card>
@@ -210,22 +208,16 @@ export function FindingsPage() {
 
       {data?.available && (
         <>
-          <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-            <StatCard label={t('models')} value={kpis.models} icon={<ShieldCheck className="w-3.5 h-3.5" />} accent={palette.accent} hint={isFa ? 'مدل‌های از-صفر آزمایش‌شده' : 'scratch models evaluated'} />
+          {overview.length > 0 && <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
+            <StatCard label={t('models')} value={kpis.models} icon={<ShieldCheck className="w-3.5 h-3.5" />} accent={palette.accent} hint={t('findings_title')} />
             <StatCard label={isFa ? 'F3 قوی' : 'Strong F3'} value={`${kpis.f3Strong} / ${kpis.models}`} icon={<ShieldCheck className="w-3.5 h-3.5" />} accent={palette.good} hint={isFa ? 'آسیب مهم‌ها > تصادفی > کم‌اهمیت‌ها' : 'top > random > bottom damage'} />
             <StatCard label={isFa ? 'X1 میانگین ρ' : 'X1 mean ρ'} value={fmtNum(kpis.x1, 3)} icon={<Activity className="w-3.5 h-3.5" />} accent={palette.warn} hint={isFa ? 'نویز دستهٔ bf16' : 'bf16 batch noise'} />
             <StatCard label={isFa ? 'X2 میانگین ρ' : 'X2 mean ρ'} value={fmtNum(kpis.x2, 3)} icon={<Activity className="w-3.5 h-3.5" />} accent={palette.accent2} hint={isFa ? 'حساسیت سیاست جایگاه' : 'position policy sensitivity'} />
             <StatCard label={isFa ? 'X9 میانگین ρ' : 'X9 mean ρ'} value={fmtNum(kpis.x9, 3)} icon={<Activity className="w-3.5 h-3.5" />} accent={palette.accent} hint={isFa ? 'پایداری ادامهٔ مرجع' : 'continuation stability'} />
             <StatCard label={isFa ? 'ΔNLL داور' : 'Oracle ΔNLL'} value={fmtNum(kpis.oracleDnll, 3)} icon={<Activity className="w-3.5 h-3.5" />} accent={palette.warn} hint={isFa ? 'حذف ۸۰٪ با نگه‌داشتهٔ داور' : '80% removal keeping oracle set'} />
-          </div>
+          </div>}
 
-          <InfoNote tone="success">
-            {isFa
-              ? 'صحت پیاده‌سازی: برابری لاجیت و کش مدل‌های از-صفر با HuggingFace در حد ۰٫۰، برابری داور حذف با حلقهٔ کند مستقل در حد 1e-5، و برابری با run_remove قدیم در حد 6e-8. تنها مداخلهٔ آزمایش‌ها remove_gap است.'
-              : 'Implementation correctness: scratch models match HuggingFace logits/cache at 0.0, the removal oracle matches an independent slow loop to 1e-5 and the old run_remove to 6e-8. All experiments use remove_gap only.'}
-          </InfoNote>
-
-          <Card title={t('overview_title')} subtitle={`${isFa ? 'منبع' : 'source'}: ${data.source_dir}`}>
+          {overview.length > 0 && <Card title={t('overview_title')} subtitle={`${isFa ? 'منبع' : 'source'}: ${data.source_dir}`}>
             <div className="overflow-x-auto rounded-xl border border-slate-800">
               <table className="w-full text-[11px]">
                 <thead className="bg-slate-950/70 border-b border-slate-800">
@@ -254,9 +246,9 @@ export function FindingsPage() {
                 </tbody>
               </table>
             </div>
-          </Card>
+          </Card>}
 
-          <Card
+          {matrix.length > 0 && <Card
             title={t('matrix_title')}
             subtitle={`${matrix.length} ${isFa ? 'ردیف' : 'rows'} · ${matrixModels.length} ${t('models')} · ${matrixMethods.length} ${isFa ? 'روش' : 'methods'}`}
             actions={
@@ -264,6 +256,7 @@ export function FindingsPage() {
                 <div className="relative">
                   <Search className="w-3.5 h-3.5 text-slate-500 absolute top-1/2 -translate-y-1/2 start-2" />
                   <input
+                    aria-label={t('search_method')}
                     value={methodSearch}
                     onChange={(e) => setMethodSearch(e.target.value)}
                     placeholder={t('search_method')}
@@ -271,6 +264,7 @@ export function FindingsPage() {
                   />
                 </div>
                 <select
+                  aria-label={t('filter_model')}
                   value={modelFilter}
                   onChange={(e) => setModelFilter(e.target.value)}
                   className="rounded-lg border border-slate-700 bg-slate-950/80 px-2 py-1.5 text-[11px] text-slate-200"
@@ -288,7 +282,7 @@ export function FindingsPage() {
                 <thead className="bg-slate-950/90 sticky top-0 z-10 border-b border-slate-800">
                   <tr>
                     {colsToUse.map((col) => (
-                      <th key={col} className="py-2 px-2 text-start font-semibold text-slate-400 whitespace-nowrap">
+                      <th key={col} aria-sort={sortKey === col ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined} className="py-2 px-2 text-start font-semibold text-slate-400 whitespace-nowrap">
                         <button type="button" onClick={() => toggleSort(col)} className="inline-flex items-center gap-1 hover:text-slate-100 cursor-pointer">
                           {labelOf(col, lang)}
                           {sortKey === col ? (
@@ -317,26 +311,16 @@ export function FindingsPage() {
                 </tbody>
               </table>
             </div>
-          </Card>
+          </Card>}
 
-          <Card
+          {data.report_markdown && <Card
             title={t('report_title')}
-            subtitle={isFa ? 'متن کامل گزارش محلی (اسکرول‌شدنی) — همهٔ بخش‌ها از فایل گزارش خوانده می‌شوند.' : 'Full local report (scrollable).'}
-            actions={
-              <Button
-                size="sm"
-                variant="outline"
-                icon={<Download className="w-3.5 h-3.5" />}
-                onClick={() => downloadText('futurekl_cleanroom_report_fa.md', data.report_markdown, 'text/markdown')}
-              >
-                Markdown
-              </Button>
-            }
+            subtitle={t('findings_intro')}
           >
-            <div className="max-h-[620px] overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/40 p-4 markdown">
+            <div dir="rtl" lang="fa" tabIndex={0} className="max-h-[620px] overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/40 p-4 markdown">
               <ReactMarkdown remarkPlugins={[remarkGfm]}>{data.report_markdown}</ReactMarkdown>
             </div>
-          </Card>
+          </Card>}
         </>
       )}
     </div>

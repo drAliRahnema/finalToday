@@ -16,13 +16,9 @@ OFFICIAL ALGORITHM (snapkv/monkeypatch/snapkv_utils.py, SnapKV.update_kv):
 
 OFFICIAL DEFAULTS: window_size=64, kernel_size=5, pooling='avgpool'.
 
-HARNESS ADAPTATION: LayerContext exposes the true post-RoPE Q/K so steps 1-3
-are reproduced literally; when only a zero proxy is available we fall back to
-rows of the captured softmaxed ``ctx.attn`` (same window-query attention mass,
-up to the renormalisation of the truncated rows).  The official method
-selects per KV head; ``LayerContext`` is token-level, so we expose the
-per-head selection through ``per_head_keep_mask`` and reduce the union to
-exactly ``ctx.budget`` tokens using the head-max pooled score.
+HARNESS ADAPTATION: recompute standard causal attention from post-RoPE Q/K
+(or take captured rows when Q is unavailable). Custom model scales or local
+masks may differ. The suffix is reserved separately from the reported scores.
 """
 
 from __future__ import annotations
@@ -70,14 +66,17 @@ def _pool_1d(x: np.ndarray, kernel: int, mode: str = "avg") -> np.ndarray:
 def observation_window_attention(
     ctx: LayerContext, pool_kernel: int = 5, pooling: str = "avg"
 ) -> tuple[np.ndarray, int]:
-    """Official SnapKV/PyramidKV/AdaKV scoring core.
+    """Window-scoring core for SnapKV, PyramidKV, LU-KV and RocketKV.
 
     Returns ``(scores, w)`` where ``scores`` is (heads, seq_len): the pooled
     observation-window attention mass received by each PREFIX key column
     (window columns are 0), and ``w`` is the effective window size.
     """
-    w = min(ctx.observation_window, ctx.seq_len)
+    w = min(max(ctx.observation_window, 0), ctx.capacity)
     s = ctx.seq_len
+    scores = np.zeros((ctx.num_heads, s), dtype=np.float64)
+    if not w or w == s:
+        return scores, w
     use_qk = ctx.queries is not None and ctx.keys is not None and bool(np.any(ctx.queries))
     if use_qk:
         d = max(int(ctx.head_dim), 1)
@@ -94,7 +93,6 @@ def observation_window_attention(
     else:
         # proxy fallback: rows of the captured softmaxed attention (see docstring)
         prefix_mass = ctx.attn[:, -w:, : s - w].sum(axis=1).astype(np.float64)
-    scores = np.zeros((ctx.num_heads, s), dtype=np.float64)
     pooled = np.stack([_pool_1d(prefix_mass[h], pool_kernel, pooling)
                        for h in range(ctx.num_heads)])
     scores[:, : s - w] = pooled
@@ -103,7 +101,7 @@ def observation_window_attention(
 @register("snapkv")
 class SnapKV(EvictionMethod):
     description = (
-        "Official SnapKV: per-head softmax(Q_window K^T/sqrt(d)) summed over "
+        "SnapKV adaptation: per-head softmax(Q_window K^T/sqrt(d)) summed over "
         "the observation-window queries, avg-pooled (kernel 5, official "
         "default), per-head top-k over the prefix; the window is kept verbatim."
     )
@@ -133,17 +131,11 @@ class SnapKV(EvictionMethod):
 
         # token-level reduction: head-max pooled score, trimmed to the budget
         head_max = scores.max(axis=0)
-        token_scores = head_max.copy()
-        token_scores[window_mask] = np.inf
-        if remaining > 0:
-            cand = np.where(window_mask, np.inf, head_max)
-            keep_mask = self._topk_mask(cand, ctx.budget)
-        else:
-            keep_mask = window_mask
+        keep_mask = self._project_heads(ctx, per_head, head_max, window_mask)
         return SelectionResult(
             keep_mask=keep_mask,
             per_head_keep_mask=per_head,
-            scores=token_scores,
+            scores=head_max,
             info={"pooling": self.pooling, "pool_kernel": self.pool_kernel,
                   "window": w},
         )

@@ -9,7 +9,7 @@ from .base import EvictionMethod, LayerContext, SelectionResult, register
 
 @register("full_kv")
 class FullKV(EvictionMethod):
-    description = "No eviction: keeps the entire cache. Upper bound on quality / oracle recall."
+    description = "No eviction: keeps the entire cache as the reference."
     source = "n/a (reference)"
 
     def select_keep_mask(self, ctx: LayerContext) -> SelectionResult:
@@ -38,9 +38,8 @@ class StreamingLLM(EvictionMethod):
     source = "Xiao et al., 'Efficient Streaming Language Models with Attention Sinks', ICLR 2024"
 
     def select_keep_mask(self, ctx: LayerContext) -> SelectionResult:
-        recent = max(ctx.budget - ctx.sink_tokens, 0)
-        mask = self._sink_and_recent_mask(ctx.seq_len, ctx.sink_tokens, recent)
-        return SelectionResult(keep_mask=mask)
+        mask = ctx.protected(ctx.capacity)
+        return SelectionResult(keep_mask=mask, scores=mask.astype(np.float64))
 
 
 @register("last_k")

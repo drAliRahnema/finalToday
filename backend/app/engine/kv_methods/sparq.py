@@ -19,7 +19,7 @@ OFFICIAL ALGORITHM (sparq.py::sparq_attn, stage 1 = the token-selection step):
 HARNESS ADAPTATION: stage 1's per-head ranking is exactly the "which tokens
 survive" decision we can measure, so per head we keep top-k of the official
 partial-channel softmax score (k = budget), expose it via
-``per_head_keep_mask``, and reduce to a token mask by votes + partial score.
+``per_head_keep_mask``, and reduce to a token mask by votes + full-dot tiebreak.
 Stage 2's full re-scoring is reflected by re-ranking the union with the true
 dot product q.k before trimming to ``ctx.budget``.
 """
@@ -35,7 +35,7 @@ from .base import EvictionMethod, LayerContext, SelectionResult, register
 @register("sparq")
 class SparQ(EvictionMethod):
     description = (
-        "Official SparQ stage 1: per head, softmax over partial logits built "
+        "SparQ proxy: per head, softmax over partial logits built "
         "from the r=head_dim/8 strongest |query| channels with the official "
         "compensating scale sqrt(d*sum|q_r|/sum|q|); top-k keys per head are "
         "kept and re-ranked by the full dot product (stage 2)."
@@ -53,7 +53,7 @@ class SparQ(EvictionMethod):
         r = max(1, int(round(head_dim / self.compression_ratio)))
 
         per_head = np.zeros((ctx.num_heads, s), dtype=bool)
-        partial = np.zeros((ctx.num_heads, s), dtype=np.float64)
+        best_dot = np.full(s, -np.inf)
         for h in range(ctx.num_heads):
             qh = q[h]
             i1 = np.argsort(-np.abs(qh))[:r]                    # official top-r |q|
@@ -64,19 +64,19 @@ class SparQ(EvictionMethod):
                               / max(np.abs(qh).sum(), 1e-12))
             logits = logits / max(scale, 1e-12)
             # causal for the final query: no future positions to rank
-            logits[s:] = -np.inf
             mx = logits.max()
             p = np.exp(logits - mx)
-            partial[h] = p / p.sum()                            # s_hat (softmax)
-            per_head[h] = self._topk_mask(partial[h].copy(), ctx.budget)
+            per_head[h] = self._topk_mask(p / p.sum(), ctx.capacity)
+            chosen = per_head[h]
+            best_dot[chosen] = np.maximum(best_dot[chosen], ctx.keys[h, chosen] @ qh)
 
         # stage-2 re-rank of the union by the FULL query dot product
-        full_logits = ctx.keys @ q[:, :, None]
-        full_logits = full_logits[:, :, 0]                      # (H, S)
         votes = per_head.sum(axis=0)
-        token_scores = votes.astype(float) * 1e6 + full_logits.max(axis=0)
-        union = per_head.any(axis=0)
-        token_scores[~union] = -np.inf
+        token_scores = votes.astype(float)
+        union = votes > 0
+        if union.any():
+            dots = best_dot[union]
+            token_scores[union] += 0.5 * (dots - dots.min()) / max(float(np.ptp(dots)), 1e-12)
         keep_mask = self._topk_mask(token_scores, ctx.budget)
         return SelectionResult(
             keep_mask=keep_mask,

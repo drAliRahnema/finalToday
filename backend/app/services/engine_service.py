@@ -39,13 +39,13 @@ def _safe_spearman(a: list[float], b: list[float]) -> Optional[float]:
     if arr_a.std() == 0 or arr_b.std() == 0:
         return None
     r = spearmanr(arr_a, arr_b).statistic
-    return round(float(r), 4) if np.isfinite(r) else None
+    return float(r) if np.isfinite(r) else None
 
 
 def oracle_kept_mask(imp: np.ndarray, N: int, frac: float, sink: int) -> np.ndarray:
     """SINK forced + top (K - sink) among the rest; K = round(frac*N) (thesis rule)."""
     sink_n = min(int(sink), N)
-    K = min(k_budget(N, frac), max(N - sink_n, 1))
+    K = k_budget(N, frac, sink_n)
     keep = np.zeros(N, dtype=bool)
     if sink_n:
         keep[:sink_n] = True
@@ -120,7 +120,7 @@ def _build_token_rows(tokens_ids: list[int], tokens_text: list[str], imp: np.nda
             "id": int(tokens_ids[i]),
             "text": tokens_text[i],
             "is_sink": i < int(sink),
-            "importance": round(val, 6),
+            "importance": val,
             "normalized": round(val / max_imp, 5) if max_imp > 0 else 0.0,
             "rank": int(ranks[i]),
             "kept_by_oracle": bool(kept_mask[i]),
@@ -152,6 +152,7 @@ def run_measurement(params: dict[str, Any], progress: ProgressFn) -> dict[str, A
     progress(0.05, "tokenizing")
     prompt_text, source = resolve_prompt(params, tok)
     ids = tok(prompt_text, add_special_tokens=False, return_tensors="pt").input_ids.to(device)
+    raw_length = int(ids.shape[1])
     if ids.shape[1] > max_tokens:
         ids = ids[:, -max_tokens:]  # thesis rule: left truncation
     N = int(ids.shape[1])
@@ -163,7 +164,7 @@ def run_measurement(params: dict[str, Any], progress: ProgressFn) -> dict[str, A
             f"prompt too short after tokenization (N={N}); need at least {settings.min_prompt_tokens} tokens"
         )
     context = int(getattr(model, "context_length", spec["context_length"]))
-    m = max(1, min(m_req, context - N - 2, settings.max_m))
+    m = min(m_req, context - N + 1, settings.max_m)
     if m < 1:
         raise ValueError(f"context too short for prompt N={N} with context={context}")
 
@@ -196,7 +197,7 @@ def run_measurement(params: dict[str, Any], progress: ProgressFn) -> dict[str, A
     tokens_rows = _build_token_rows(token_ids, token_texts, imp, sink, kept_mask)
 
     result: dict[str, Any] = {
-        "schema": 1,
+        "schema": 2,
         "task": task,
         "protocol": {
             "intervention": "remove_gap",
@@ -207,7 +208,10 @@ def run_measurement(params: dict[str, Any], progress: ProgressFn) -> dict[str, A
             "m_eff": int(m_eff),
             "frac": frac,
             "sink": sink,
-            "budget": int(k_budget(N, frac)),
+            "budget": k_budget(N, frac, sink),
+            "cache": "preallocated_kv_prefill_and_cached_teacher_forcing",
+            "nll_steps": int(m_eff),
+            "seed": 1234,
             "oracle_kept_count": int(kept_mask.sum()),
             "max_tokens": max_tokens,
             "batch_units": batch_units,
@@ -217,8 +221,8 @@ def run_measurement(params: dict[str, Any], progress: ProgressFn) -> dict[str, A
         "prompt": {
             "source": source,
             "text": prompt_text,
-            "raw_length_tokens": N,
-            "truncated": bool(N >= max_tokens),
+            "raw_length_tokens": raw_length,
+            "truncated": raw_length > N,
         },
         "tokens": tokens_rows,
         "continuation": {
@@ -230,14 +234,11 @@ def run_measurement(params: dict[str, Any], progress: ProgressFn) -> dict[str, A
             "text": cont_full_text,
         },
         "oracle": {
-            "importance": [round(float(v), 6) for v in imp.tolist()],
-            "total": round(float(imp.sum()), 6),
-            "mean": round(float(imp.mean()), 6),
-            "max": round(float(imp.max()), 6),
-            "diffs": [
-                [round(float(v), 5) for v in row]
-                for row in np.asarray(R.diffs, dtype=np.float64).tolist()
-            ],
+            "importance": imp.tolist(),
+            "total": float(imp.sum()),
+            "mean": float(imp.mean()),
+            "max": float(imp.max()),
+            "diffs": R.diffs[:, :m_eff].tolist(),
             "kept_indices": [int(i) for i in np.flatnonzero(kept_mask).tolist()],
         },
     }
@@ -260,16 +261,16 @@ def run_measurement(params: dict[str, Any], progress: ProgressFn) -> dict[str, A
         progress(0.88, "evaluating_methods")
         names = list(res.keys())
         keep_masks = [res[nm]["keep"] for nm in names]
-        ev = eval_keep_sets_remove(model, ids, y, R.p_ref, m_eff, keep_masks)
+        ev = eval_keep_sets_remove(model, ids, y, R.p_ref, m_eff, keep_masks, batch_units)
 
         methods_out: list[dict[str, Any]] = []
         xs: list[float] = []
         ys: list[float] = []
         for j, nm in enumerate(names):
             rm = rank_metrics(imp, res[nm]["imp"], frac, sink=sink)
-            jacc = round(float(jaccard_keep(res[nm]["keep"], kept_mask)), 4)
-            delta_nll = round(float(ev["delta_nll_remove"][j]), 5)
-            kl_rm = round(float(ev["kl_remove_mean"][j]), 5)
+            jacc = jaccard_keep(res[nm]["keep"], kept_mask)
+            delta_nll = float(ev["delta_nll_remove"][j])
+            kl_rm = float(ev["kl_remove_mean"][j])
             group = registry.METHOD_TO_GROUP.get(nm, "baseline")
             gmeta = registry.METHOD_GROUPS[group]
             scores = np.asarray(res[nm]["imp"], dtype=np.float64)
@@ -295,7 +296,8 @@ def run_measurement(params: dict[str, Any], progress: ProgressFn) -> dict[str, A
                 "budget": int(res[nm]["budget"]),
                 "has_scores": bool(res[nm]["has_scores"]),
                 "note": res[nm]["note"],
-                "scores": [round(float(v), 5) for v in norm_scores.tolist()],
+                "scores": norm_scores.tolist(),
+                "raw_scores": scores.tolist(),
                 "keep": [bool(b) for b in np.asarray(res[nm]["keep"], dtype=bool).tolist()],
                 "per_layer_kept": [int(x) for x in res[nm]["per_layer_kept"]],
             })
@@ -326,6 +328,7 @@ def cache_key(params: dict[str, Any]) -> str:
             "max_tokens", "batch_units", "observation_window", "apply_chat_template",
         )
     }
+    relevant["protocol_version"] = 2
     if relevant.get("text"):
         relevant["text_hash"] = hashlib.sha256(str(relevant.pop("text")).encode("utf-8")).hexdigest()
     blob = json.dumps(relevant, sort_keys=True, ensure_ascii=False, default=str)

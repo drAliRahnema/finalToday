@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import {
   Clock3,
   Eye,
@@ -18,44 +18,23 @@ import {
   fmtTime,
 } from '../components/ui';
 import { useApp } from '../context/AppContext';
+import { useVisibleData } from '../hooks/useVisibleData';
 import { api } from '../lib/api';
 import { configSummary, statusLabel } from '../lib/format';
 import { statusTone } from '../lib/a11y';
-import type { JobDetail, JobSummary } from '../types';
+import type { JobDetail } from '../types';
+
+const listRecent = (signal: AbortSignal) => api.listRuns(150, signal);
 
 export function HistoryPage({ onOpenRun }: { onOpenRun: (job: JobDetail) => void }) {
   const { t, lang, pushToast } = useApp();
   const isFa = lang === 'fa';
-  const [jobs, setJobs] = useState<JobSummary[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { data: jobs = [], loading, error, refresh } = useVisibleData(listRecent, 3500);
+  const [actionError, setError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
-  const pollRef = useRef<number | null>(null);
-
-  const load = useCallback(async (silent = false) => {
-    if (!silent) setLoading(true);
-    try {
-      const list = await api.listRuns(150);
-      setJobs(list);
-      setError(null);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'failed to load runs');
-    } finally {
-      if (!silent) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    void load();
-    pollRef.current = window.setInterval(() => {
-      void load(true);
-    }, 3500);
-    return () => {
-      if (pollRef.current !== null) window.clearInterval(pollRef.current);
-    };
-  }, [load]);
 
   const view = async (id: string) => {
+    setError(null);
     setBusyId(id);
     try {
       const detail = await api.getRun(id);
@@ -68,11 +47,12 @@ export function HistoryPage({ onOpenRun }: { onOpenRun: (job: JobDetail) => void
   };
 
   const cancel = async (id: string) => {
+    setError(null);
     setBusyId(id);
     try {
       await api.cancelRun(id);
       pushToast('info', t('toast_cancelled'));
-      void load(true);
+      refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'cancel failed');
     } finally {
@@ -82,12 +62,13 @@ export function HistoryPage({ onOpenRun }: { onOpenRun: (job: JobDetail) => void
 
   const remove = async (id: string) => {
     if (!window.confirm(t('confirm_delete'))) return;
+    setError(null);
     setBusyId(id);
     try {
       const res = await api.deleteRun(id);
       if (res.action === 'cancel_requested') pushToast('info', t('toast_cancelled'));
       else pushToast('success', t('toast_deleted'));
-      void load(true);
+      refresh();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'delete failed');
     } finally {
@@ -106,19 +87,20 @@ export function HistoryPage({ onOpenRun }: { onOpenRun: (job: JobDetail) => void
         }
         subtitle={t('history_intro')}
         actions={
-          <Button size="sm" variant="outline" icon={<RefreshCw className="w-3.5 h-3.5" />} loading={loading} onClick={() => void load()}>
+          <Button size="sm" variant="outline" icon={<RefreshCw className="w-3.5 h-3.5" />} loading={loading} onClick={refresh}>
             {t('refresh')}
           </Button>
         }
       >
-        {error && <div className="mb-3"><ErrorBanner message={error} onRetry={() => void load()} retryLabel={t('retry')} /></div>}
+        {error && <div className="mb-3"><ErrorBanner message={`${t('api_error')}: ${error}`} onRetry={refresh} retryLabel={t('retry')} /></div>}
+        {actionError && <div className="mb-3"><ErrorBanner message={`${t('error_title')}: ${actionError}`} /></div>}
         {loading && jobs.length === 0 && <Spinner label={t('loading')} />}
         {!loading && jobs.length === 0 && !error && (
           <EmptyState icon={<Clock3 className="w-10 h-10" />} title={t('empty_history')} />
         )}
         {jobs.length > 0 && (
-          <div className="overflow-x-auto rounded-xl border border-slate-800">
-            <table className="w-full text-[11px]">
+          <div className="overflow-x-auto rounded-xl border border-slate-800" tabIndex={0} role="region" aria-label={t('history_title')}>
+            <table className="w-full text-[11px] history-table">
               <thead className="bg-slate-950/70 border-b border-slate-800">
                 <tr className="text-slate-400">
                   <th className="py-2 px-2 text-start font-semibold">{t('col_id')}</th>
@@ -148,7 +130,7 @@ export function HistoryPage({ onOpenRun }: { onOpenRun: (job: JobDetail) => void
                             </div>
                           )}
                           {job.error && !active && (
-                            <span className="text-[10px] text-rose-300 max-w-[180px] truncate" title={job.error}>{job.error}</span>
+                            <details className="text-xs text-rose-300 w-48"><summary className="cursor-pointer">{t('error_title')}</summary><p dir="auto">{job.error}</p></details>
                           )}
                         </div>
                       </td>
@@ -170,7 +152,7 @@ export function HistoryPage({ onOpenRun }: { onOpenRun: (job: JobDetail) => void
                           <Button
                             size="sm"
                             variant="ghost"
-                            disabled={!job.result_available || busy}
+                            disabled={!job.result_available || !!busyId}
                             loading={busy}
                             icon={<Eye className="w-3.5 h-3.5" />}
                             onClick={() => void view(job.id)}
@@ -179,11 +161,11 @@ export function HistoryPage({ onOpenRun }: { onOpenRun: (job: JobDetail) => void
                             {t('view')}
                           </Button>
                           {active ? (
-                            <Button size="sm" variant="danger" icon={<Square className="w-3 h-3" />} onClick={() => void cancel(job.id)}>
+                            <Button size="sm" variant="danger" disabled={!!busyId} icon={<Square className="w-3 h-3" />} onClick={() => void cancel(job.id)}>
                               {t('cancel')}
                             </Button>
                           ) : (
-                            <Button size="sm" variant="ghost" disabled={busy} icon={<Trash2 className="w-3.5 h-3.5" />} onClick={() => void remove(job.id)} title={t('delete')}>
+                            <Button size="sm" variant="ghost" disabled={!!busyId} icon={<Trash2 className="w-3.5 h-3.5" />} onClick={() => void remove(job.id)} title={t('delete')}>
                               {t('delete')}
                             </Button>
                           )}
@@ -198,7 +180,7 @@ export function HistoryPage({ onOpenRun }: { onOpenRun: (job: JobDetail) => void
         )}
         {jobs.length > 0 && (
           <p className={cx('text-[10px] text-slate-500 mt-2', isFa ? 'text-start' : 'text-end')}>
-            {isFa ? 'فهرست هر ۳٫۵ ثانیه به‌روزرسانی می‌شود؛ اجراهای در حال انجام را می‌توانید لغو کنید.' : 'List refreshes every 3.5 s; running jobs can be cancelled.'}
+            {isFa ? 'تا وقتی این صفحه را می‌بینید، فهرست هر ۳٫۵ ثانیه به‌روز می‌شود.' : 'Refreshes every 3.5 s while this page is visible.'}
           </p>
         )}
       </Card>

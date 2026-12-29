@@ -1,11 +1,13 @@
 @import "tailwindcss";
+@import "@fontsource-variable/vazirmatn";
+@import "@fontsource-variable/jetbrains-mono";
 
 @layer base {
   :root {
     color-scheme: dark;
   }
   html {
-    font-family: 'Vazirmatn', system-ui, -apple-system, 'Segoe UI', sans-serif;
+    font-family: 'Vazirmatn Variable', system-ui, -apple-system, 'Segoe UI', sans-serif;
   }
   body {
     min-height: 100vh;
@@ -15,7 +17,7 @@
       #020617;
   }
   code, pre, .font-mono, .ltr-nums {
-    font-family: 'JetBrains Mono', 'Fira Code', ui-monospace, monospace;
+    font-family: 'JetBrains Mono Variable', 'Vazirmatn Variable', ui-monospace, monospace;
     font-variant-numeric: tabular-nums;
   }
   code, pre {
@@ -28,8 +30,73 @@
   }
   [dir='rtl'] .ltr-nums {
     direction: ltr;
-    display: inline-block;
     unicode-bidi: isolate;
+  }
+  [dir='rtl'] span.ltr-nums {
+    display: inline-block;
+  }
+  html {
+    scroll-padding-top: 8.5rem;
+    overflow-wrap: anywhere;
+  }
+  pre[dir='auto'] {
+    unicode-bidi: plaintext;
+    text-align: start;
+  }
+  button, select, summary {
+    cursor: pointer;
+  }
+  button:disabled, select:disabled, option:disabled {
+    cursor: not-allowed;
+    opacity: .7;
+  }
+  input, select, textarea, .fk-card, .grid > * {
+    min-width: 0;
+    max-width: 100%;
+  }
+  th, td {
+    overflow-wrap: normal;
+  }
+  td details {
+    overflow-wrap: anywhere;
+  }
+}
+
+:focus-visible {
+  outline: 3px solid #a5b4fc !important;
+  outline-offset: 2px;
+}
+.text-slate-500, .text-slate-600, .placeholder\:text-slate-600::placeholder {
+  color: #94a3b8;
+}
+.recharts-cartesian-axis-tick-value {
+  fill: #aab9cf;
+}
+.fk-card :is(.text-\[10px\], .text-\[11px\]) {
+  font-size: .75rem;
+  line-height: 1.6;
+}
+.history-table tr > :last-child {
+  position: sticky;
+  inset-inline-end: 0;
+  background: #0f172a;
+  border-inline-start: 1px solid #334155;
+}
+@media (max-width: 640px) {
+  button, input:not([type='checkbox']), select {
+    min-height: 2.25rem;
+  }
+  html {
+    scroll-padding-top: 5rem;
+  }
+  .history-table tr > :last-child > div {
+    flex-direction: column;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: .001ms !important;
+    transition-duration: .001ms !important;
   }
 }
 
@@ -64,7 +131,7 @@
   border-color: #cbd5e1 !important;
   box-shadow: 0 0 0 1px rgba(248, 250, 252, 0.25);
 }
-[data-contrast='high'] .fk-muted {
+[data-contrast='high'] :is(.fk-muted, .text-slate-400, .text-slate-500, .text-slate-600) {
   color: #e2e8f0 !important;
 }
 [data-reduced-motion='true'] *,

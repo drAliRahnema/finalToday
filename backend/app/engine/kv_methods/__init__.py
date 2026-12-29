@@ -1,11 +1,4 @@
-"""Importing this package registers every built-in eviction method.
-
-To add a method later: create kv_bench/methods/my_method.py (see
-kv_bench/methods/base.py for the interface + an example), then add one
-import line below. To remove a method without deleting its file, either
-comment out its import line here, or call
-kv_bench.methods.base.unregister("method_name") at runtime.
-"""
+"""Register benchmark policies, including static adapters for non-eviction methods."""
 from . import base  # noqa: F401  (registry + interface)
 from . import baselines  # noqa: F401  (full_kv, random, streaming_llm)
 from . import h2o  # noqa: F401

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
@@ -39,11 +39,23 @@ export function Header({
   onTab: (tab: TabId) => void;
 }) {
   const { lang, setLang, t, a11y, setA11y, models, modelsLoading, health, healthError, activeModelId, setActiveModelId, palette } = useApp();
+  const accessButton = useRef<HTMLButtonElement>(null);
+  const menuButton = useRef<HTMLButtonElement>(null);
   const [showA11y, setShowA11y] = useState(false);
   const [showMobileNav, setShowMobileNav] = useState(false);
   const isFa = lang === 'fa';
 
   const activeModel = models.find((m) => m.id === activeModelId);
+  const modelOptions = (
+    <>
+      {!activeModelId && <option value="" disabled>{modelsLoading ? t('loading') : t('no_cached')}</option>}
+      {models.map(m => (
+        <option key={m.id} value={m.id} disabled={!m.cached} className="bg-slate-900 text-slate-100">
+          {m.name} · {m.params}{!m.cached ? ` · ${t('not_cached')}` : ''}
+        </option>
+      ))}
+    </>
+  );
 
   const simOptions: { id: SimulationFilter; label: string }[] = [
     { id: 'none', label: t('sim_none') },
@@ -63,7 +75,17 @@ export function Header({
   const filterMatrix = a11y.simulationFilter !== 'none' ? COLORBLIND_SVG_FILTERS[a11y.simulationFilter] : null;
 
   return (
-    <header className="sticky top-0 z-50 border-b border-slate-800/80 bg-slate-950/85 backdrop-blur-xl">
+    <header className="sticky top-0 z-50 border-b border-slate-800/80 bg-slate-950/95 backdrop-blur-xl" onKeyDown={e => {
+      if (e.key !== 'Escape') return;
+      if (showA11y) {
+        setShowA11y(false);
+        accessButton.current?.focus();
+      } else if (showMobileNav) {
+        setShowMobileNav(false);
+        menuButton.current?.focus();
+      }
+    }}>
+      <span className="sr-only" id="model-hint">{t('local_hint')}</span>
       {filterMatrix && (
         <svg className="hidden" aria-hidden>
           <defs>
@@ -85,8 +107,8 @@ export function Header({
             </div>
             <div className="min-w-0">
               <div className="flex items-center gap-2 flex-wrap">
-                <span className="font-extrabold text-base text-white tracking-tight">{t('app_name')}</span>
-                <Badge tone="violet">{t('protocol_badge')}</Badge>
+                <span className="font-extrabold text-sm sm:text-base text-white tracking-tight truncate" dir="ltr">{t('app_name')}</span>
+                <Badge tone="violet" className="hidden sm:inline-flex">{t('protocol_badge')}</Badge>
                 <Badge tone="green" className="hidden md:inline-flex">{t('clean_badge')}</Badge>
               </div>
               <p className="text-[11px] text-slate-400 truncate hidden sm:block">{t('app_tagline')}</p>
@@ -122,18 +144,14 @@ export function Header({
               <BrainCircuit className="w-3.5 h-3.5 text-amber-400" />
               <select
                 aria-label={t('model')}
+                aria-describedby="model-hint"
+                title={t('local_hint')}
                 value={activeModelId}
                 onChange={(e) => setActiveModelId(e.target.value)}
                 disabled={modelsLoading || models.length === 0}
                 className="bg-transparent text-[11px] font-semibold text-amber-200 focus:outline-none max-w-[150px] cursor-pointer"
               >
-                {models.length === 0 && <option value={activeModelId}>{modelsLoading ? t('loading') : activeModelId}</option>}
-                {models.map((m) => (
-                  <option key={m.id} value={m.id} className="bg-slate-900 text-slate-100">
-                    {m.name} · {m.params}
-                    {m.cached ? '' : ' (not cached)'}
-                  </option>
-                ))}
+                {modelOptions}
               </select>
               {activeModel?.loaded && (
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="model loaded" />
@@ -143,6 +161,8 @@ export function Header({
             {/* accessibility menu */}
             <div className="relative">
               <button
+                ref={accessButton}
+                aria-label={t('accessibility')}
                 onClick={() => setShowA11y((v) => !v)}
                 className={cx(
                   'flex items-center gap-1.5 px-2 py-1.5 rounded-lg text-xs font-semibold border transition cursor-pointer',
@@ -158,8 +178,8 @@ export function Header({
               </button>
               {showA11y && (
                 <>
-                  <button className="fixed inset-0 z-40 cursor-default" aria-label="close" onClick={() => setShowA11y(false)} />
-                  <div className="absolute end-0 mt-2 w-80 sm:w-96 z-50 rounded-2xl border border-slate-700 bg-slate-900 p-4 shadow-2xl space-y-3">
+                  <button tabIndex={-1} className="fixed inset-0 z-40 cursor-default" aria-label={t('close')} onClick={() => setShowA11y(false)} />
+                  <div className="fixed top-14 end-3 w-96 max-w-[calc(100vw-1.5rem)] max-h-[75dvh] overflow-y-auto z-50 rounded-2xl border border-slate-700 bg-slate-900 p-4 shadow-2xl space-y-3">
                     <div className="flex items-center justify-between border-b border-slate-800 pb-2">
                       <span className="font-bold text-xs text-white flex items-center gap-1.5">
                         <PaletteIcon className="w-3.5 h-3.5 text-amber-400" />
@@ -179,6 +199,7 @@ export function Header({
                           return (
                             <button
                               key={opt.id}
+                              aria-pressed={active}
                               onClick={() => setA11y({ ...a11y, palette: opt.id })}
                               className={cx(
                                 'flex items-center gap-2 rounded-lg border px-2 py-1.5 text-[11px] text-start transition cursor-pointer',
@@ -218,6 +239,7 @@ export function Header({
                     <div className="pt-2 border-t border-slate-800">
                       <div className="text-[11px] font-semibold text-slate-300 mb-1">{t('simulation_filter')}</div>
                       <select
+                        aria-label={t('simulation_filter')}
                         value={a11y.simulationFilter}
                         onChange={(e) => setA11y({ ...a11y, simulationFilter: e.target.value as SimulationFilter })}
                         className="w-full rounded-lg border border-slate-700 bg-slate-950 px-2 py-1.5 text-[11px] text-slate-200"
@@ -244,9 +266,11 @@ export function Header({
 
             {/* mobile nav trigger */}
             <button
+              ref={menuButton}
               onClick={() => setShowMobileNav((v) => !v)}
               className="lg:hidden p-2 rounded-lg bg-slate-900 border border-slate-700 text-slate-300 cursor-pointer"
-              aria-label="menu"
+              aria-expanded={showMobileNav}
+              aria-label={isFa ? 'فهرست' : 'Menu'}
             >
               <Menu className="w-4 h-4" />
             </button>
@@ -261,6 +285,7 @@ export function Header({
             return (
               <button
                 key={item.id}
+                aria-current={active ? 'page' : undefined}
                 onClick={() => onTab(item.id)}
                 className={cx(
                   'flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold transition whitespace-nowrap cursor-pointer border',
@@ -272,7 +297,7 @@ export function Header({
                 <Icon className={cx('w-4 h-4', active ? 'text-indigo-300' : 'text-slate-500')} />
                 {t(item.key)}
                 {item.badge && (
-                  <span className={cx('rounded-full px-1.5 py-0.5 text-[10px] leading-none', active ? 'bg-indigo-500/25 text-indigo-200' : 'bg-slate-800 text-slate-400')}>
+                  <span aria-hidden="true" className={cx('rounded-full px-1.5 py-0.5 text-[10px] leading-none', active ? 'bg-indigo-500/25 text-indigo-200' : 'bg-slate-800 text-slate-400')}>
                     {item.badge}
                   </span>
                 )}
@@ -281,20 +306,21 @@ export function Header({
           })}
           <span className="ms-auto hidden xl:inline-flex items-center gap-2 text-[10px] text-slate-500">
             <HardDrive className="w-3 h-3" />
-            {health ? `${health.device} · ${health.models_cached.length} cached · ${health.jobs} runs` : t('status_checking')}
+            {healthError ? t('status_down') : health ? `${health.device} · ${health.models_cached.length} ${isFa ? 'مدل محلی' : 'cached'} · ${health.jobs} ${isFa ? 'اجرا' : 'runs'}` : t('status_checking')}
             <Sparkles className="w-3 h-3 text-amber-400" />
           </span>
         </nav>
 
         {/* mobile nav drawer */}
         {showMobileNav && (
-          <nav className="lg:hidden grid grid-cols-2 gap-1.5 py-3 border-t border-slate-800/60">
+          <nav className="lg:hidden grid grid-cols-2 gap-1.5 py-3 border-t border-slate-800/60 max-h-[70dvh] overflow-auto">
             {TABS.map((item) => {
               const Icon = item.icon;
               const active = activeTab === item.id;
               return (
                 <button
                   key={item.id}
+                  aria-current={active ? 'page' : undefined}
                   onClick={() => {
                     onTab(item.id);
                     setShowMobileNav(false);
@@ -314,15 +340,17 @@ export function Header({
             <div className="col-span-2 flex items-center gap-2 pt-1">
               <span className="text-[11px] text-slate-400">{t('model')}:</span>
               <select
+                aria-label={t('model')}
+                aria-describedby="model-hint"
+                disabled={modelsLoading || !models.length}
                 value={activeModelId}
                 onChange={(e) => setActiveModelId(e.target.value)}
-                className="flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] text-amber-200"
+                className="flex-1 min-w-0 rounded-lg border border-slate-700 bg-slate-900 px-2 py-1.5 text-[11px] text-amber-200"
               >
-                {models.map((m) => (
-                  <option key={m.id} value={m.id}>{m.name} · {m.params}</option>
-                ))}
+                {modelOptions}
               </select>
             </div>
+            <p className="col-span-2 text-xs text-slate-300">{t('local_hint')}</p>
           </nav>
         )}
       </div>

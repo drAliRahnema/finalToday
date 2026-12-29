@@ -8,7 +8,7 @@ pipeline + Sec. 3, HTML of arXiv:2510.27641v1 read on 2026-10-31).  Like the
 kivi/palu/duet precedent this carries the DOCUMENTED-IMPLEMENTATION label: the
 one thing the paper needs that this harness does not have is a second (DRAFT)
 MODEL, so the draft-attention source is an explicit approximation (below),
-while the nucleus-selection and pruning logic is the official one.
+and the per-row nucleus here uses sorting rather than a specialized kernel.
 
 OFFICIAL ALGORITHM:
   1. Layer mapping f: verifier layer j <- draft layer i chosen by
@@ -29,7 +29,7 @@ HARNESS APPROXIMATION (single model, per-layer token budget):
     ``ctx.aux['attn_draft']``; if absent (hand-built contexts) fall back to
     this layer's own rows, flagged in info.
   * nucleus per (draft head, query) row: minimal prefix reaching mass p via a
-    threshold pivot (sorting-free, mirroring the paper's no-sort kernel).
+    stable descending sort, breaking ties by original token index.
   * token score: fraction of (head, query) nucleus sets that INCLUDE the
     token -- the speculated utility the verifier should keep it for.
   * keep = sink+recent protection (harness convention, mirrors the always-
@@ -59,29 +59,25 @@ class SpecAttn(EvictionMethod):
 
     def select_keep_mask(self, ctx: LayerContext) -> SelectionResult:
         draft = ctx.aux.get("attn_draft") if ctx.aux else None
-        if draft is not None and draft.shape[-2:] != (ctx.seq_len, ctx.seq_len):
+        if draft is not None and (draft.ndim != 3 or not draft.shape[0]
+                      or draft.shape[-2:] != (ctx.seq_len, ctx.seq_len)):
             draft = None
-        a = (draft if draft is not None else ctx.attn).astype(np.float64)
+        a = draft if draft is not None else ctx.attn
         s = ctx.seq_len
-        rows = a.reshape(-1, s)                             # (H*S, S) query rows
-
-        # sorting-free nucleus: pivot = value where cumulative mass crosses p
-        # (approximate the minimal-cover by a mass threshold on the row: a
-        # token is in the nucleus iff its attention share is large enough that
-        # rows' nuclei must contain it -- exact per-row top-p below.)
-        freq = np.zeros((a.shape[0], s), dtype=np.float64)  # per-head membership
         p = self.top_p
-        for hh in range(a.shape[0]):
-            row = np.sort(a[hh], axis=1)[:, ::-1]           # (S_rows, S) desc
-            cum = np.cumsum(row, axis=1)
-            # nucleus index k per row: first k with cum >= p
-            kk = np.argmax(cum >= p, axis=1)
-            thr = row[np.arange(row.shape[0]), kk]          # per-row cutoff value
-            freq[hh] = (a[hh] >= thr[:, None]).mean(axis=0)  # membership freq over queries
-        scores = freq.mean(axis=0)                          # (S,)
-
-        protect = self._sink_and_recent_mask(s, sink=min(ctx.sink_tokens, s),
-                                             recent=min(ctx.observation_window, s))
+        hits = np.zeros(s, dtype=np.int64)
+        for head in a:
+          order = np.argsort(-head, axis=1, kind="stable")
+          weights = np.take_along_axis(head, order, axis=1)
+          cum = np.cumsum(weights, axis=1, dtype=np.float64)
+          # Compare mass BEFORE each key to p times the observed row mass.
+          # This includes the crossing key but not its tied neighbours.
+          take = weights > 0
+          take[:, 0] &= p > 0
+          take[:, 1:] &= cum[:, :-1] < p * cum[:, -1:]
+          hits += np.bincount(order[take], minlength=s)
+        scores = hits / (a.shape[0] * s)
+        protect = ctx.protected(ctx.observation_window)
         cand = np.where(protect, np.inf, scores)
         keep_mask = self._topk_mask(cand, ctx.budget)
 

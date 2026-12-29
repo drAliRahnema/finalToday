@@ -29,72 +29,64 @@ export function useRunJob() {
   const [creating, setCreating] = useState(false);
   const esRef = useRef<EventSource | null>(null);
   const pollRef = useRef<number | null>(null);
-  const activeRef = useRef(true);
+  const generation = useRef(0);
 
   const cleanup = useCallback(() => {
+    generation.current++;
     if (esRef.current) {
       esRef.current.close();
       esRef.current = null;
     }
     if (pollRef.current !== null) {
-      window.clearInterval(pollRef.current);
+      window.clearTimeout(pollRef.current);
       pollRef.current = null;
     }
   }, []);
 
-  useEffect(() => {
-    activeRef.current = true;
-    return () => {
-      activeRef.current = false;
-      cleanup();
-    };
-  }, [cleanup]);
-
-  const applyDetail = useCallback((detail: JobDetail) => {
-    if (!activeRef.current) return;
-    setJob(detail);
-  }, []);
+  useEffect(() => cleanup, [cleanup]);
 
   const startPolling = useCallback(
-    (id: string) => {
-      if (pollRef.current !== null) return;
+    (id: string, version: number) => {
       const tick = async () => {
+        if (generation.current !== version) return;
         try {
           const detail = await api.getRun(id);
-          applyDetail(detail);
-          if (['done', 'error', 'cancelled'].includes(detail.status)) {
-            if (pollRef.current !== null) {
-              window.clearInterval(pollRef.current);
-              pollRef.current = null;
-            }
-          }
+          if (generation.current !== version) return;
+          setJob(detail);
+          setError(null);
+          if (['done', 'error', 'cancelled'].includes(detail.status)) return;
         } catch (err) {
+          if (generation.current !== version) return;
           setError(err instanceof Error ? err.message : 'polling failed');
         }
+        pollRef.current = window.setTimeout(tick, 1000);
       };
-      pollRef.current = window.setInterval(() => void tick(), 700);
       void tick();
     },
-    [applyDetail],
+    [],
   );
 
   const start = useCallback(
     async (req: RunRequest): Promise<RunResult | null> => {
       cleanup();
+      const version = generation.current;
       setError(null);
       setCreating(true);
       try {
         const created = await api.createRun(req);
+        if (generation.current !== version) return null;
         if (created.reused) {
           const full = await api.getRun(created.id);
+          if (generation.current !== version) return null;
           const detail = { ...full, reused: true };
-          applyDetail(detail);
+          setJob(detail);
           return detail.result;
         }
         setJob({ ...placeholderJob(created.id, req.task), reused: false });
         const es = new EventSource(api.eventsUrl(created.id));
         esRef.current = es;
         es.addEventListener('progress', (ev) => {
+          if (esRef.current !== es) return;
           try {
             const data = JSON.parse((ev as MessageEvent).data) as Partial<JobDetail>;
             setJob((prev) => (prev ? { ...prev, ...data } : prev));
@@ -102,36 +94,33 @@ export function useRunJob() {
             /* ignore malformed event */
           }
         });
-        es.addEventListener('final', () => {
+        const fetchDetail = () => {
+          if (esRef.current !== es) return;
           es.close();
           esRef.current = null;
-          void api
-            .getRun(created.id)
-            .then((full) => applyDetail(full))
-            .catch(() => startPolling(created.id));
-        });
-        es.onerror = () => {
-          // EventSource may fail behind proxies; fall back to polling.
-          es.close();
-          esRef.current = null;
-          startPolling(created.id);
+          startPolling(created.id, version);
         };
+        es.addEventListener('final', fetchDetail);
+        es.onerror = fetchDetail;
         return null;
       } catch (err) {
+        if (generation.current !== version) return null;
         setError(err instanceof Error ? err.message : 'failed to start run');
         return null;
       } finally {
-        setCreating(false);
+        if (generation.current === version) setCreating(false);
       }
     },
-    [applyDetail, cleanup, startPolling],
+    [cleanup, startPolling],
   );
 
   const cancel = useCallback(async () => {
     if (!job) return;
+    const version = generation.current;
     try {
       await api.cancelRun(job.id);
     } catch (err) {
+      if (generation.current !== version) return;
       setError(err instanceof Error ? err.message : 'cancel failed');
     }
   }, [job]);
@@ -140,13 +129,15 @@ export function useRunJob() {
     (detail: JobDetail) => {
       cleanup();
       setError(null);
-      applyDetail(detail);
+      setCreating(false);
+      setJob(detail);
     },
-    [applyDetail, cleanup],
+    [cleanup],
   );
 
   const clear = useCallback(() => {
     cleanup();
+    setCreating(false);
     setJob(null);
     setError(null);
   }, [cleanup]);

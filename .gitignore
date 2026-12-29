@@ -9,6 +9,7 @@ backend/.env
 # generated runs (keep the folder via .gitkeep)
 backend/data/runs/*.json
 backend/data/runs/*.tmp
+final_res/
 
 # Node / frontend
 frontend/node_modules/

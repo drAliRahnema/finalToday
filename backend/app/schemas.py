@@ -14,7 +14,7 @@ class RunRequest(BaseModel):
     model_id: str = registry.DEFAULT_MODEL_ID
     dataset_idx: Optional[int] = None
     text: Optional[str] = Field(default=None, max_length=24_000)
-    m: int = Field(default=16, ge=1, le=64)
+    m: int = Field(default=100, ge=1, le=100)
     frac: float = Field(default=0.2, ge=0.05, le=0.8)
     sink: int = Field(default=4, ge=0, le=8)
     max_tokens: int = Field(default=384, ge=32, le=512)
@@ -100,6 +100,8 @@ class ModelInfo(BaseModel):
     num_heads: int
     num_kv_heads: int
     head_dim: int
+    global_head_dim: int | None = None
+    num_kv_shared_layers: int = 0
     vocab_size: int
     context_length: int
     rope_base: float

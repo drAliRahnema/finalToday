@@ -22,12 +22,11 @@ AdaptiveSnapKV.update_kv + calcul_attn_sore):
      (per-head top-capacity mass reweighting) and ``skip`` (uniform-budget
      warm-up layers) default to off / 0 and are not modelled here.
   4. Each head keeps its own top-``capacity_h`` prefix tokens plus the window.
-     (pyram_mode additionally gives ``base_capacity`` the same depth-growing
-     schedule as PyramidKV.)
+    (The optional pyramid mode is not used.)
 
 HARNESS ADAPTATION: ``base_capacity = ctx.budget - window`` (the token quota
-is shared across heads here), so ``sum_h capacity_h == num_heads *
-base_capacity`` exactly as official.  Per-head selections are exposed via
+is shared across heads here). Rounding may change the head total, but not
+the projected token budget. Per-head selections are exposed via
 ``per_head_keep_mask``; the token-level mask keeps the window plus tokens
 ranked by (number of heads that selected it, head-max score) trimmed to
 ``ctx.budget`` votes.
@@ -43,7 +42,7 @@ from .snapkv import _pool_1d
 @register("adakv")
 class AdaKV(EvictionMethod):
     description = (
-        "Official Ada-KV: SnapKV-style window scores (mean over queries, "
+        "Ada-KV adaptation: SnapKV-style window scores (mean over queries, "
         "max-pool kernel 7) with a GLOBAL top-k across all heads deciding "
         "each head's budget (floor-smoothed), so concentrated heads keep "
         "more and dispersed heads fewer tokens than a uniform split."
@@ -63,10 +62,12 @@ class AdaKV(EvictionMethod):
     def _head_scores(self, ctx: LayerContext) -> tuple[np.ndarray, int]:
         """Official calcul_attn_sore: window attention, MEAN over queries,
         pooled (kernel 7, max by default).  Returns (H, S) with window = 0."""
-        w = min(self.window, ctx.observation_window, ctx.seq_len)
+        w = max(0, min(self.window, ctx.observation_window, ctx.capacity))
         s = ctx.seq_len
-        prefix = ctx.attn[:, s - w:, : s - w].mean(axis=1).astype(np.float64)
         scores = np.zeros((ctx.num_heads, s), dtype=np.float64)
+        if not w or w == s:
+            return scores, w
+        prefix = ctx.attn[:, s - w:, : s - w].mean(axis=1, dtype=np.float64)
         scores[:, : s - w] = np.stack([_pool_1d(prefix[h], self.pool_kernel, self.pooling)
                                        for h in range(ctx.num_heads)])
         return scores, w
@@ -76,7 +77,7 @@ class AdaKV(EvictionMethod):
         s = ctx.seq_len
         window_mask = np.zeros(s, dtype=bool)
         window_mask[s - w:] = True
-        base_capacity = max(ctx.budget - w, 0)
+        base_capacity = ctx.capacity - w
         h = ctx.num_heads
 
         # ---- official adaptive budget: global top-k over per-head SORTED scores
@@ -85,21 +86,18 @@ class AdaKV(EvictionMethod):
             sorted_scores = np.sort(scores[:, : s - w], axis=1)[:, ::-1]
             flat = sorted_scores.reshape(-1)                      # (H*(S-w),)
             k = h * base_capacity
-            if k < flat.size:
-                thresh_idx = np.argpartition(-flat, k - 1)[:k]
-            else:
-                thresh_idx = np.arange(flat.size)
+            thresh_idx = np.flatnonzero(self._topk_mask(flat, k))
             counts = np.bincount(thresh_idx // max(s - w, 1), minlength=h)[:h]
             floor_capacity = int(base_capacity * self.floor_ratio)
             capacity = np.rint(counts * (1.0 - self.floor_ratio) + floor_capacity).astype(np.int64)
             capacity = np.clip(capacity, 0, max(s - w, 0))
+            if ctx.capacity == s:
+                capacity.fill(s - w)
 
         # ---- per-head selection (official gather of top-capacity_h indices)
         per_head = np.tile(window_mask, (h, 1))
         if base_capacity > 0:
-            s_pref = scores.copy()
-            s_pref[:, s - w:] = -np.inf
-            order = np.argsort(-s_pref[:, : s - w], axis=1)       # (H, S-w) token idx
+            order = np.argsort(-scores[:, :s - w], axis=1, kind="stable")
             ranks = np.arange(s - w)[None, :]
             sel = ranks < capacity[:, None]                       # per head top-c_h
             rows = np.repeat(np.arange(h), [int(c) for c in capacity])
@@ -109,8 +107,8 @@ class AdaKV(EvictionMethod):
         votes = per_head.sum(axis=0).astype(np.float64)
         head_max = scores.max(axis=0)
         token_scores = votes * 1e6 + head_max
-        token_scores[window_mask] = np.inf
-        keep_mask = self._topk_mask(token_scores, ctx.budget)
+        token_scores[window_mask] = 0.0  # protected, not scored as a prefix key
+        keep_mask = self._topk_mask(np.where(window_mask, np.inf, token_scores), ctx.capacity)
         return SelectionResult(
             keep_mask=keep_mask,
             per_head_keep_mask=per_head,

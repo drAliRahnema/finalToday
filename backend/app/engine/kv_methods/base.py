@@ -1,26 +1,17 @@
-"""Core abstractions for the kv_bench v2 harness.
-
-This module is imported as ``kv_bench.methods.base`` (per the architecture
-in the reference design). It defines:
-
-* :class:`LayerContext`  -- the per-layer view of a sample that every
-  eviction method and the oracle consume.
-* :class:`SelectionResult` -- what a method returns.
-* :class:`EvictionMethod`  -- the abstract base every method implements.
-* A registry (``register``/``get_method``/``available_methods``/``unregister``).
-
-HETA is deliberately NOT registered here as an eviction method -- it plays
-the *oracle* role only (see ``kv_bench.oracle``).
-"""
+"""Layer-level KV policy adapters. See docs/policies.md for proxy limitations."""
 from __future__ import annotations
 
 import abc
+import logging
 from dataclasses import dataclass, field
+from functools import wraps
+from time import perf_counter
 from typing import Callable, Dict, Optional
 
 import numpy as np
 
 _REGISTRY: Dict[str, "type[EvictionMethod]"] = {}
+_LOG = logging.getLogger(__name__)
 
 
 def register(name: str) -> Callable[[type], type]:
@@ -34,6 +25,29 @@ def register(name: str) -> Callable[[type], type]:
             )
         _REGISTRY[name] = cls
         cls.method_name = name
+        select = cls.select_keep_mask
+
+        @wraps(select)
+        def traced(self: EvictionMethod, ctx: LayerContext) -> SelectionResult:
+            """Use application log handlers; do not dump prompt tensors or create files."""
+            if not _LOG.isEnabledFor(logging.DEBUG):
+                return select(self, ctx)
+            started = perf_counter()
+            try:
+                result: SelectionResult = select(self, ctx)
+            except Exception:
+                _LOG.exception("KV policy=%s layer=%d N=%d B=%d", name, ctx.layer_idx, ctx.seq_len, ctx.budget)
+                raise
+            _LOG.debug(
+                "KV policy=%s layer=%d H=%d D=%d capacity=min(%d,max(0,%d))=%d "
+                "sink=%d window=%d kept=%s info=%s elapsed_ms=%.3f",
+                name, ctx.layer_idx, ctx.num_heads, ctx.head_dim, ctx.seq_len, ctx.budget,
+                ctx.capacity, ctx.sink_tokens, ctx.observation_window,
+                np.flatnonzero(result.keep_mask).tolist(), result.info, (perf_counter() - started) * 1000,
+            )
+            return result
+
+        cls.select_keep_mask = traced
         return cls
 
     return _wrap
@@ -76,6 +90,17 @@ class LayerContext:
     #: that need the raw text (real HETA attribution).
     aux: dict = field(default_factory=dict)
 
+    @property
+    def capacity(self) -> int:
+        """Physical token limit; head-specific allocations may differ."""
+        return min(self.seq_len, max(0, int(self.budget)))
+
+    def protected(self, recent: int = 0, *, sink: int | None = None) -> np.ndarray:
+        """Reserve the prefix first and the newest affordable suffix second."""
+        prefix = min(self.capacity, max(0, self.sink_tokens if sink is None else sink))
+        tail = min(self.capacity - prefix, max(0, recent))
+        return EvictionMethod._sink_and_recent_mask(self.seq_len, prefix, tail)
+
 
 @dataclass
 class SelectionResult:
@@ -105,9 +130,25 @@ class EvictionMethod(abc.ABC):
         mask = np.zeros_like(scores, dtype=bool)
         if k <= 0:
             return mask
-        idx = np.argpartition(-scores, k - 1)[:k]
-        mask[idx] = True
+        if k == scores.size:
+            mask.fill(True)
+            return mask
+        # Partition is linear but arbitrary on ties. Resolve the cutoff by index.
+        cutoff = np.partition(scores, scores.size - k)[-k]
+        mask = scores > cutoff
+        ties = np.flatnonzero(scores == cutoff)
+        mask[ties[:k - int(mask.sum())]] = True
         return mask
+
+    @staticmethod
+    def _project_heads(
+        ctx: LayerContext, per_head: np.ndarray, scores: np.ndarray, protected: np.ndarray,
+    ) -> np.ndarray:
+        """Prefer protected positions, then the union, then fill by score."""
+        order = np.lexsort((np.arange(ctx.seq_len), -scores, ~per_head.any(axis=0), ~protected))
+        keep = np.zeros(ctx.seq_len, dtype=bool)
+        keep[order[:ctx.capacity]] = True
+        return keep
 
     @staticmethod
     def _sink_and_recent_mask(seq_len: int, sink: int, recent: int) -> np.ndarray:

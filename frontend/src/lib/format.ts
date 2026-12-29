@@ -56,7 +56,7 @@ export function downloadText(filename: string, content: string, mime = 'applicat
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function categoryLabel(t: (key: string) => string, category: string): string {

@@ -119,7 +119,7 @@ def test_methods_pipeline_on_tiny_model():
     assert progress_calls[-1] == (2, 2)
     for nm in names:
         assert res[nm]["keep"].shape == (12,)
-        assert res[nm]["budget"] == 3  # round(0.25*12)
+        assert res[nm]["budget"] == 4  # sink floor exceeds round(0.25*12)
         assert res[nm]["kept_count"] >= min(4, 12)  # sink protected
     keep_masks = [res[nm]["keep"] for nm in names]
     ev = eval_keep_sets_remove(model, ids, y, R.p_ref, m_eff, keep_masks, batch_units=4)

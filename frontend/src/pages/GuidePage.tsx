@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   BookOpen,
   Calculator,
@@ -8,7 +8,8 @@ import {
   ShieldAlert,
   Sigma,
 } from 'lucide-react';
-import { Badge, Card } from '../components/ui';
+import { Badge, Card, ErrorBanner, Spinner } from '../components/ui';
+import { useVisibleData } from '../hooks/useVisibleData';
 import { useApp } from '../context/AppContext';
 import { GLOSSARY } from '../data/glossary';
 import { api } from '../lib/api';
@@ -17,16 +18,8 @@ import type { MethodInfo } from '../types';
 export function GuidePage() {
   const { t, lang } = useApp();
   const isFa = lang === 'fa';
-  const [methods, setMethods] = useState<MethodInfo[]>([]);
+  const { data: methods = [], loading, error, refresh } = useVisibleData(api.methods);
   const [glossarySearch, setGlossarySearch] = useState('');
-
-  useEffect(() => {
-    let live = true;
-    api.methods().then((m) => live && setMethods(m)).catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, []);
 
   const families = useMemo(() => {
     const map = new Map<string, { id: string; label_fa: string; label_en: string; color: string; methods: MethodInfo[] }>();
@@ -67,9 +60,7 @@ export function GuidePage() {
           <div>
             <h1 className="text-base font-bold text-white">{t('guide_title')}</h1>
             <p className="text-xs text-slate-400 leading-relaxed mt-1 max-w-3xl">
-              {isFa
-                ? 'این آزمایشگاه بر سه ستون بنا شده است: داور علّی Future-KL با حذف فیزیکی توکن، مدل‌های از-صفر مطابق کدهای rasbt، و ۲۵ سیاست رسمی حذف KV که با توجه و Q/K واقعی همان مدل اجرا می‌شوند.'
-                : 'The lab rests on three pillars: the Future-KL causal oracle with physical token removal, rasbt-style from-scratch models, and 25 official KV policies run on the model’s real attention and Q/K.'}
+              {t('benchmark_intro_text')}
             </p>
           </div>
         </div>
@@ -85,10 +76,10 @@ export function GuidePage() {
           }
         >
           <p className="text-xs text-slate-300 leading-relaxed mb-3">{t('guide_formula')}</p>
-          <div className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 overflow-x-auto">
+          <div dir="ltr" className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 overflow-x-auto">
             <code className="text-[11px] text-indigo-200 whitespace-pre">
 {`P = [t_0 ... t_{N-1}]                  prompt tokens
-Y = [y_0 ... y_{m-1}]                  greedy continuation of FULL prompt (EOS cuts at m_eff)
+Y = [y_0 ... y_{m_eff-1}]              greedy continuation (includes EOS if generated)
 p_k   = p(. | P,      Y_{<k})          reference distribution
 q_i,k = p(. | P\\{i}, Y_{<k})          after removing token i (original RoPE ids kept)
 
@@ -100,10 +91,10 @@ imp(t_i) = sum_{k=0}^{m_eff-1} D[i,k]`}
             {[
               { label: isFa ? 'مداخله' : 'Intervention', value: 'remove_gap' },
               { label: isFa ? 'جهت واگرایی' : 'Divergence', value: 'KL(full ‖ removed)' },
-              { label: isFa ? 'افق پیش‌فرض' : 'Default horizon', value: 'm = 12' },
+              { label: isFa ? 'افق پیش‌فرض' : 'Default horizon', value: 'm = 100' },
               { label: isFa ? 'سهمیهٔ پیش‌فرض' : 'Default budget', value: 'frac = 20%' },
-              { label: isFa ? 'Sink' : 'Sink', value: '4 tokens' },
-              { label: isFa ? 'برش' : 'Truncation', value: 'left @ 384' },
+              { label: isFa ? 'پیش‌فرض آغازین' : 'Default sink', value: 'sink = 4' },
+              { label: isFa ? 'سقف پیش‌فرض ورودی' : 'Default prompt cap', value: 'N ≤ 384' },
             ].map((x) => (
               <div key={x.label} className="rounded-lg border border-slate-800 bg-slate-950/50 px-2.5 py-2">
                 <div className="text-[10px] text-slate-500">{x.label}</div>
@@ -127,7 +118,7 @@ imp(t_i) = sum_{k=0}^{m_eff-1} D[i,k]`}
                 <span className="mt-0.5 w-5 h-5 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-indigo-300 text-[10px] font-bold flex items-center justify-center shrink-0">
                   {i + 1}
                 </span>
-                <span>{line}</span>
+                <span>{line}{i === 3 && <code dir="ltr" className="block mt-2 text-indigo-200">K = min(N, max(sink, 1, round(N * frac)))</code>}</span>
               </li>
             ))}
           </ol>
@@ -156,11 +147,14 @@ imp(t_i) = sum_{k=0}^{m_eff-1} D[i,k]`}
         title={
           <span className="flex items-center gap-2">
             <Layers className="w-4 h-4 text-violet-400" />
-            {isFa ? 'خانواده‌های ۲۵ روش' : '25 method families'}
+            {isFa ? 'گروه‌های سیاست‌های انتخاب توکن' : 'Token-selection policy groups'}
           </span>
         }
-        subtitle={isFa ? 'گروه‌بندی مطابق فصل ۲ و جدول ۶٫۲ رساله؛ توضیح هر الگوریتم از سند رسمی خود روش خوانده می‌شود.' : 'Grouping follows the thesis chapter 2 / table 6.2; each algorithm description comes from its own catalog entry.'}
+        subtitle={<>{isFa ? 'چهار روش پایه: ' : 'Four baselines: '}<bdi dir="ltr">full_kv, random, first_k, last_k</bdi></>}
       >
+        {loading && <Spinner label={t('loading')} />}
+        {error && <ErrorBanner message={`${t('api_error')}: ${error}`} onRetry={refresh} retryLabel={t('retry')} />}
+        {!error && !loading && !methods.length && <p role="status">{isFa ? 'فهرست سیاست‌ها خالی است.' : 'No policies available.'}</p>}
         <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
           {families.map((f) => (
             <div key={f.id} className="rounded-xl border border-slate-800 bg-slate-950/50 p-3">
@@ -173,7 +167,6 @@ imp(t_i) = sum_{k=0}^{m_eff-1} D[i,k]`}
                 {f.methods.map((m) => (
                   <span
                     key={m.name}
-                    title={m.description}
                     className="font-mono text-[10px] px-1.5 py-0.5 rounded-md border border-slate-800 bg-slate-900/70 text-slate-300 ltr-nums"
                   >
                     {m.name}
@@ -196,6 +189,7 @@ imp(t_i) = sum_{k=0}^{m_eff-1} D[i,k]`}
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-500 absolute top-1/2 -translate-y-1/2 start-2" />
             <input
+              aria-label={t('glossary_title')}
               value={glossarySearch}
               onChange={(e) => setGlossarySearch(e.target.value)}
               placeholder={isFa ? 'جست‌وجو در واژه‌نامه…' : 'Search glossary…'}
@@ -235,27 +229,7 @@ imp(t_i) = sum_{k=0}^{m_eff-1} D[i,k]`}
         }
       >
         <div className="rounded-xl border border-amber-500/25 bg-amber-950/20 p-3.5">
-          <p className="text-xs text-amber-100/90 leading-relaxed">{t('limitations_text')}</p>
-        </div>
-        <div className="grid sm:grid-cols-3 gap-2.5 mt-3 text-[11px]">
-          <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3">
-            <div className="font-bold text-slate-200 mb-1">{isFa ? 'مدل‌های پوشش‌داده‌شده' : 'Models covered'}</div>
-            <p className="text-slate-400 leading-relaxed">
-              Qwen3-0.6B · Qwen3-1.7B · Gemma3-270M · Gemma3-1B-pt
-            </p>
-          </div>
-          <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3">
-            <div className="font-bold text-slate-200 mb-1">{isFa ? 'روش‌های پوشش‌داده‌شده' : 'Methods covered'}</div>
-            <p className="text-slate-400 leading-relaxed">
-              {methods.length} {isFa ? 'سیاست رسمی از رساله' : 'official thesis policies'}
-            </p>
-          </div>
-          <div className="rounded-xl border border-slate-800 bg-slate-950/50 p-3">
-            <div className="font-bold text-slate-200 mb-1">{isFa ? 'گزارش کمّی' : 'Quantitative report'}</div>
-            <p className="text-slate-400 leading-relaxed">
-              {isFa ? 'نویز bf16، حساسیت جایگاه و غیرجمع‌پذیری اهمیت تک‌توکنی در تب یافته‌ها' : 'bf16 noise, position sensitivity, non-additivity of single-token importance in Findings'}
-            </p>
-          </div>
+          <p className="text-xs text-amber-100/90 leading-relaxed">{t('limitations_text')} {t('evidence_scope')}</p>
         </div>
       </Card>
     </div>

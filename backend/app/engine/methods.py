@@ -1,8 +1,7 @@
 """Harness for the 25 KV-cache policies on the clean-room rasbt-style models.
 
-Every policy is the official implementation from ``fk/kv_methods`` (ported
-unchanged from the thesis code base; each file documents the published
-algorithm and its source).  The harness only builds the per-layer context from
+These are local policy adaptations, including proxies (see docs/policies.md),
+not official reproductions. The harness builds the per-layer context from
 the clean-room model's REAL prefill attention + post-RoPE Q/K/V, runs every
 policy, aggregates the per-layer decisions into one token-level importance
 ranking + one keep set per policy (same budget rule as the thesis), and
@@ -19,6 +18,8 @@ evaluates everything with the REMOVAL-ONLY protocol:
 """
 from __future__ import annotations
 
+import os
+from concurrent.futures import ThreadPoolExecutor
 from typing import Callable, Dict, List, Optional, Sequence
 
 import numpy as np
@@ -27,15 +28,16 @@ from scipy.stats import kendalltau, spearmanr
 
 from .kv_methods import available_methods, get_method
 from .kv_methods.base import LayerContext
-from .oracle import divergence_rows
+from .kv_cache import KVCache
+from .oracle import cached_rows, divergence_rows
 
 SINK = 4
 OBSERVATION_WINDOW = 32
 METHOD_NAMES = available_methods()  # all 25 registered (20 papers + 4 baselines + mmr)
 
 
-def k_budget(n: int, frac: float) -> int:
-    return max(1, int(round(frac * n)))
+def k_budget(n: int, frac: float, sink: int = 0) -> int:
+    return min(n, max(1, sink, round(frac * n)))
 
 
 def all_method_names() -> List[str]:
@@ -49,7 +51,8 @@ def capture_layers(model, ids: torch.Tensor):
     Shapes: attn [H, N, N], queries [H, N, D], keys [H, N, D] (KV heads expanded
     to query heads for GQA, exactly like the model forward).
     """
-    out = model(ids, return_attn=True, return_qkv=True)
+    cache = KVCache(model.n_layers, window_size=ids.size(1))
+    out = model(ids, cache=cache, keep_last=1, return_attn=True, return_qkv=True)
     layers = []
     for li in range(model.n_layers):
         att = out["attn"][li][0].float().cpu().numpy()
@@ -81,10 +84,16 @@ def run_methods_on_layers(layers, N: int, frac: float, sink: int = SINK,
                           observation_window: int = OBSERVATION_WINDOW,
                           names: Optional[Sequence[str]] = None,
                           progress: Optional[Callable[[int, int], None]] = None) -> Dict[str, dict]:
-    """Run every policy on the captured layers; return token scores + keep sets."""
+    """Run every policy on the captured layers; return token scores + keep sets.
+
+    Layers are independent, so their policy calls can run in a small thread pool
+    (NumPy/SciPy kernels release the GIL).  Per-layer RNG seeds stay identical to
+    the sequential version and aggregation still visits layers in ascending order,
+    making masks and accumulated scores bit-for-bit deterministic.
+    """
     names = list(names or METHOD_NAMES)
     n_layers = len(layers)
-    budget = k_budget(N, frac)
+    budget = k_budget(N, frac, sink)
     attn_receive = _attn_received(layers)
 
     votes = {nm: np.zeros(N, dtype=np.float64) for nm in names}
@@ -93,10 +102,11 @@ def run_methods_on_layers(layers, N: int, frac: float, sink: int = SINK,
     per_layer_kept = {nm: [] for nm in names}
     has_scores = {nm: False for nm in names}
 
-    for li in range(n_layers):
+    def run_layer(li: int):
         att, q, k = layers[li]
         H, Sq, _Sk = att.shape
         draft_att = layers[max(0, li // 2)][0]
+        layer_results = {}
         for nm in names:
             meth = get_method(nm)
             aux = {"attn_draft": draft_att} if nm == "specattn" else {}
@@ -108,23 +118,53 @@ def run_methods_on_layers(layers, N: int, frac: float, sink: int = SINK,
                 rng=np.random.default_rng(1234), aux=aux,
             )
             sel = meth.select_keep_mask(ctx)
-            mask = np.asarray(sel.keep_mask, dtype=bool)[:N]
+            mask = np.asarray(sel.keep_mask, dtype=bool)
+            if mask.shape != (N,):
+                raise ValueError(f"{nm}: invalid mask shape {mask.shape}")
             k_li = int(mask.sum())
+            if sel.scores is not None:
+                s = np.asarray(sel.scores, dtype=np.float64).ravel()
+                if s.shape != (N,) or not np.isfinite(s).all():
+                    raise ValueError(f"{nm}: invalid layer scores")
+            else:
+                s = None
+            layer_results[nm] = (mask, k_li, s)
+        return li, layer_results
+
+    requested = os.environ.get("FINAL_TODAY_METHOD_WORKERS", "4")
+    try:
+        workers = max(1, int(requested))
+    except ValueError:
+        workers = 4
+    workers = min(workers, max(1, os.cpu_count() or 1), max(1, n_layers))
+    if workers > 1 and n_layers > 1:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="kv-policy") as pool:
+            layer_outputs = {}
+            for li, layer_results in pool.map(run_layer, range(n_layers)):
+                layer_outputs[li] = layer_results
+                if progress is not None:
+                    progress(len(layer_outputs), n_layers)
+    else:
+        layer_outputs = {}
+        for li in range(n_layers):
+            _, layer_results = run_layer(li)
+            layer_outputs[li] = layer_results
+            if progress is not None:
+                progress(li + 1, n_layers)
+
+    for li in range(n_layers):
+        for nm in names:
+            mask, k_li, s = layer_outputs[li][nm]
             per_layer_kept[nm].append(k_li)
             votes[nm] += mask.astype(np.float64) * float(k_li)
-            if sel.scores is not None:
-                s = np.asarray(sel.scores, dtype=np.float64).ravel()[:N]
-                if s.shape[0] < N:
-                    s = np.pad(s, (0, N - s.shape[0]))
-                score_sum[nm] += np.where(np.isfinite(s), s, 0.0) * float(k_li)
+            if s is not None:
+                score_sum[nm] += s * float(k_li)
                 score_cnt[nm] += k_li
                 has_scores[nm] = True
-        if progress is not None:
-            progress(li + 1, n_layers)
 
     out: Dict[str, dict] = {}
     for nm in names:
-        keep_all = min(per_layer_kept[nm]) >= N
+        keep_all = nm == "full_kv" or budget == N
         if keep_all:
             keep = np.arange(N)
             agg = "keep-all reference (full cache)"
@@ -156,19 +196,30 @@ def run_methods_on_layers(layers, N: int, frac: float, sink: int = SINK,
 
 # --------------------------------------------------------------------------- metrics
 def rank_metrics(y: np.ndarray, s: np.ndarray, frac: float, sink: int = SINK) -> dict:
-    """Identical to the thesis ``_rank_metrics`` (sink excluded, Recall@K on full N)."""
-    idx = np.arange(sink, len(y))
+    """Identical to the thesis ``_rank_metrics`` (sink excluded, Recall@K on full N).
+
+    Non-finite scores are replaced by zero before ranking, matching the
+    defensive finite-value handling of ``myTest``'s Spearman helper, so a
+    malformed policy score produces ``None`` instead of a NaN warning.
+    """
+    y = np.asarray(y, dtype=np.float64).ravel()
+    s = np.asarray(s, dtype=np.float64).ravel()
+    if y.shape != s.shape:
+        raise ValueError("importance and policy scores must have the same length")
+    y = np.where(np.isfinite(y), y, 0.0)
+    s = np.where(np.isfinite(s), s, 0.0)
+    idx = np.arange(max(0, int(sink)), len(y))
     yy, ss = y[idx], s[idx]
     res = {"spearman": None, "kendall": None, "recall_at_k": None}
     if len(yy) > 6 and yy.std() > 0 and ss.std() > 0:
         r = spearmanr(yy, ss).statistic
         t = kendalltau(yy, ss).statistic
-        res["spearman"] = round(float(r), 4) if np.isfinite(r) else None
-        res["kendall"] = round(float(t), 4) if np.isfinite(t) else None
+        res["spearman"] = float(r) if np.isfinite(r) else None
+        res["kendall"] = float(t) if np.isfinite(t) else None
         k = min(max(1, int(round(frac * len(y)))), max(len(y) - sink, 1))
-        top_y = set(np.argsort(-yy)[:k].tolist())
-        top_s = set(np.argsort(-ss)[:k].tolist())
-        res["recall_at_k"] = round(len(top_y & top_s) / k, 4)
+        top_y = set(np.argsort(-yy, kind="stable")[:k].tolist())
+        top_s = set(np.argsort(-ss, kind="stable")[:k].tolist())
+        res["recall_at_k"] = len(top_y & top_s) / k
     return res
 
 
@@ -190,10 +241,11 @@ def eval_keep_sets_remove(model, ids: torch.Tensor, y: torch.Tensor, p_ref: torc
     Returns per-policy mean per-step KL and delta-NLL of the continuation.
     """
     N = ids.shape[1]
-    m = y.shape[1]
+    m = int(m_eff)
+    p_ref = p_ref[:m]
     dev = ids.device
     logp_ref = torch.log(p_ref.clamp_min(1e-30))
-    n_step = max(0, int(m_eff) - 1)
+    n_step = m
     step = torch.arange(n_step, device=dev)
     y_tok = y[0]
     nll_ref = (-logp_ref[step, y_tok[step]]).mean().item() if n_step > 0 else 0.0
@@ -204,7 +256,10 @@ def eval_keep_sets_remove(model, ids: torch.Tensor, y: torch.Tensor, p_ref: torc
     # rows with different kept counts have different lengths -> batch per length
     by_len: Dict[int, List[int]] = {}
     for i, keep in enumerate(keep_masks):
-        by_len.setdefault(int(np.asarray(keep, dtype=bool).sum()), []).append(i)
+        mask = np.asarray(keep, dtype=bool)
+        if mask.shape != (N,) or not mask.any():
+            raise ValueError("invalid keep set")
+        by_len.setdefault(int(mask.sum()), []).append(i)
     for _n_keep, row_ids in by_len.items():
         for b0 in range(0, len(row_ids), batch_units):
             chunk_ids = row_ids[b0:b0 + batch_units]
@@ -219,7 +274,7 @@ def eval_keep_sets_remove(model, ids: torch.Tensor, y: torch.Tensor, p_ref: torc
                 poss.append(pos[0])
             seqs = torch.stack(seqs, 0)
             poss = torch.stack(poss, 0)
-            logp = torch.log_softmax(model(seqs, position_ids=poss, keep_last=m)["logits"].float(), dim=-1)
+            logp = torch.log_softmax(cached_rows(model, seqs, poss, m).float(), dim=-1)
             kl = divergence_rows(p_ref, logp, "kl")  # [B, m]
             kl_vals = kl[:, :m_eff].mean(dim=1).cpu().numpy()
             if n_step > 0:
@@ -230,4 +285,6 @@ def eval_keep_sets_remove(model, ids: torch.Tensor, y: torch.Tensor, p_ref: torc
             for j, rid in enumerate(chunk_ids):
                 kl_means[rid] = float(kl_vals[j])
                 delta_nlls[rid] = float(dn[j])
+    if not np.isfinite(kl_means).all() or not np.isfinite(delta_nlls).all():
+        raise FloatingPointError("non-finite policy damage")
     return {"kl_remove_mean": kl_means, "delta_nll_remove": delta_nlls}

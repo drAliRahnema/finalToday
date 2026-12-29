@@ -21,20 +21,9 @@ OFFICIAL ALGORITHM (Sec. 3, per layer-HEAD, once after prefill):
   Stage 3 -- channel bit allocation with the same rule on w_c, applied to the
     KEPT tokens' K cache only.
 
-HARNESS ADAPTATION (token-budget-only): this harness allocates a token count,
-i.e. every unit sits at one of the two extremes of the allocation curve --
-full precision (kept) or zero bits (evicted).  At that corner Theorem 3.3 is
-exact: raising lambda until exactly `budget` (per-head pool h*budget) units
-clear the water level <=> per-head top-k on w_t (Eq. 2, PER HEAD like the
-official pipeline -- NOT head-summed).  No recent band and no forced sink:
-the official allocator protects nothing, thresholds are w_t alone.  Stage 3 is
-reported for fidelity: the paper's channel weights w_c are computed from the
-REAL per-head Q/K column norms and, under the official half-of-bit-budget
-split, a water level on w_c gives each kept token a per-channel bit-width --
-we summarise the resulting mean allocated bits per kept K row in ``info``
-(the harness cannot store partial-precision K, only keep/drop tokens).
-The token-level mask is the per-head union trimmed to ``ctx.budget`` by max
-normalized w_t -- the standard harness reduction (as in h2o/adakv/lukv).
+HARNESS ADAPTATION: assume equal token scales and binary retention. Select
+by received attention independently per head. The K-channel statistic is
+only a threshold diagnostic, not bit allocation or measured storage.
 """
 from __future__ import annotations
 
@@ -46,63 +35,26 @@ from .base import EvictionMethod, LayerContext, SelectionResult, register
 @register("rdkv")
 class RDKV(EvictionMethod):
     description = (
-        "Official RDKV (arXiv:2605.08317): per-head rate-distortion bit "
-        "allocation; at the token-budget (zero-bit) corner Theorem 3.3 gives "
-        "per-head eviction top-k on the token distortion weight w_t=sum_tau "
-        "a_{tau,t} (Eq. 2), with the K-channel weights w_c=||Q[:,c]||*||K[:,c]"
-        "||/sqrt(d) (Eq. 4) allocating the retained K rows' bit-widths (reported "
-        "in info). No recent band, no sink -- pure water-level thresholds."
+        "RDKV binary proxy: per-head top-k received attention, no variable "
+        "precision or water-filling. Channel statistics are diagnostic only."
     )
     source = ("Zhang et al. 2026, arXiv:2605.08317 -- 'RDKV: Rate-Distortion "
               "Bit Allocation for Joint Eviction and Quantization of the KV Cache'")
 
     def select_keep_mask(self, ctx: LayerContext) -> SelectionResult:
-        s, h = ctx.seq_len, ctx.num_heads
-        d = ctx.head_dim if ctx.head_dim > 0 else (
-            ctx.keys.shape[-1] if ctx.keys is not None and ctx.keys.ndim == 3 else 64)
-        a = ctx.attn.astype(np.float64)                    # (H,S,S) causal rows sum 1
-
-        # ---- Stage 1a: token distortion weight w_t = sum_tau a_{tau,t} (Eq. 2),
-        # PER HEAD, exactly like the official pipeline (each head allocates own).
-        w_t = a.sum(axis=1)                                # (H,S)
+        w_t = ctx.attn.sum(axis=1, dtype=np.float64)
         w_t_n = w_t / (w_t.max(axis=1, keepdims=True) + 1e-12)
+        per_head = np.stack([self._topk_mask(row, ctx.capacity) for row in w_t])
+        keep_mask = self._project_heads(ctx, per_head, w_t_n.max(axis=0), ctx.protected(sink=0))
 
-        # ---- Stage 2: reverse water-filling at the zero-bit corner == per-head
-        # top-k; the official pipeline gives each head the same per-head token
-        # budget (budget_h = B_tok from the layer's bit budget).
-        pool = h * ctx.budget
-        per_head = self._topk_mask(w_t_n.ravel().copy(), pool).reshape(h, s) \
-            if pool < h * s else np.ones((h, s), dtype=bool)
-
-        # ---- Stage 1b/3: K-channel weights w_c (Eq. 4) + half-budget channel
-        # allocation summary (harness cannot store mixed-precision K rows).
-        chan_bits_mean = None
-        try:
-            q, k = ctx.queries, ctx.keys
-            if q is not None and k is not None and q.ndim == 3 and k.ndim == 3:
-                qn = np.linalg.norm(q, axis=0)             # (H, d) column norms
-                kn = np.linalg.norm(k, axis=0)             # (H, d)
-                w_c = qn * kn / np.sqrt(max(d, 1))         # (H, d)
-                # official bit split: B_head = 2*B_tok*d*16 bits, B_K = half ->
-                # average per-channel bits over kept K rows under reverse
-                # water-filling b_c* = [log2(w_c*sigma_c/lambda)]_+ with
-                # sigma_c ~ range/(2*sqrt3) ~ kn (scale proxy).  Water level set
-                # so mean bits over channels equals the average kept-token rate.
-                ws = w_c * (kn / (kn.mean(axis=1, keepdims=True) + 1e-12))
-                keep_rate = per_head.sum(axis=1).mean() / max(s, 1)
-                thr = np.quantile(ws.ravel(), max(0.0, 1.0 - keep_rate))
-                alive = ws >= thr                          # b_c > 0 (above water)
-                chan_bits_mean = round(float(alive.mean()) * 16.0, 2)
-        except Exception:
-            chan_bits_mean = None
-
-        # ---- token-level reduction: union trimmed to ctx.budget by max w_t_n
-        token_scores = w_t_n.max(axis=0)
-        union = per_head.any(axis=0)
-        if union.sum() > ctx.budget:
-            keep_mask = self._topk_mask(token_scores.copy(), ctx.budget)
-        else:
-            keep_mask = union
+        # Reduce over positions, not heads: each head has D channel weights.
+        qn = np.linalg.norm(ctx.queries, axis=1)
+        kn = np.linalg.norm(ctx.keys, axis=1)
+        weights = qn * kn / np.sqrt(ctx.head_dim)
+        scaled = weights * kn / (kn.mean(axis=1, keepdims=True) + 1e-12)
+        threshold = np.quantile(scaled, 1.0 - ctx.capacity / ctx.seq_len, axis=1, keepdims=True)
+        alive = (scaled >= threshold) & (scaled > 0) & (ctx.capacity > 0)
+        chan_bits_mean = round(float(alive.mean()) * 16.0, 2)
 
         return SelectionResult(
             keep_mask=keep_mask,

@@ -1,6 +1,6 @@
 """MMR-Greedy: redundancy-aware greedy KV selection (research/idea7.md).
 
-OFFICIAL ALGORITHM (proposal, not a published repo)
+INTERNAL PROPOSAL (not a published implementation)
 ---------------------------------------------------
 Source: research/idea7.md -- "انتخاب حریصانه‌ی آگاه از افزونگی"
 (redundancy-aware greedy selection).  The proposal replaces naive top-k by
@@ -55,22 +55,21 @@ class MMRGreedy(EvictionMethod):
     def select_keep_mask(self, ctx: LayerContext) -> SelectionResult:
         s = ctx.seq_len
         budget = int(min(max(ctx.budget, 0), s))
-        sink = min(int(ctx.sink_tokens), s, budget)
+        sink = min(max(int(ctx.sink_tokens), 0), budget)
 
         # ---- label-free importance surrogate: received attention mass ----
         imp = ctx.attn.sum(axis=1).max(axis=0)            # (S,)
 
-        # ---- cosine similarity matrix from head-mean keys ----
+        # Compute only the cosine rows selected by the greedy procedure.
         kbar = ctx.keys.mean(axis=0)                      # (S, D)
         norms = np.linalg.norm(kbar, axis=1, keepdims=True)
         kn = kbar / np.maximum(norms, 1e-12)
-        sim = kn @ kn.T                                   # (S, S)
 
         lam = self.lam if self.lam >= 0 else 0.0
         chosen: list[int] = list(range(sink))
         redundant = np.zeros(s, dtype=np.float64)         # max sim to chosen
         if sink > 0:
-            redundant = sim[:sink].max(axis=0)
+            redundant = (kn[:sink] @ kn.T).max(axis=0)
         cand = np.ones(s, dtype=bool)
         cand[:sink] = False
         while len(chosen) < budget:
@@ -81,7 +80,8 @@ class MMRGreedy(EvictionMethod):
                 break
             chosen.append(t)
             cand[t] = False
-            redundant = np.maximum(redundant, sim[t])
+            similarity = np.einsum("ij,j->i", kn, kn[t])
+            redundant = similarity if len(chosen) == 1 else np.maximum(redundant, similarity)
 
         keep = np.zeros(s, dtype=bool)
         keep[chosen] = True

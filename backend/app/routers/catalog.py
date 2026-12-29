@@ -17,6 +17,14 @@ from ..services import dataset_store, findings_service, model_registry
 router = APIRouter(prefix="/api", tags=["catalog"])
 
 
+@router.get("/evidence")
+def get_evidence() -> dict:
+    """Read batch measurements separately from historical findings."""
+    from run_experiments import DEFAULT_ROOT, evidence
+
+    return evidence(DEFAULT_ROOT)
+
+
 @router.get("/health")
 def health():
     s = get_settings()

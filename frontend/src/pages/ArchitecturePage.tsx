@@ -16,6 +16,7 @@ import {
   Layers,
   MemoryStick,
   PowerOff,
+  RefreshCw,
   Sparkles,
 } from 'lucide-react';
 import {
@@ -43,6 +44,7 @@ const PRECISIONS: { id: string; label: string; bytes: number }[] = [
 ];
 
 function layerCap(layerType: string, seqLen: number, model: ModelInfo, considerSliding: boolean): number {
+  if (layerType === 'linear_attention') return 0;
   if (considerSliding && layerType === 'sliding_attention' && model.sliding_window) {
     return Math.min(seqLen, model.sliding_window);
   }
@@ -50,17 +52,19 @@ function layerCap(layerType: string, seqLen: number, model: ModelInfo, considerS
 }
 
 function kvBytes(model: ModelInfo, seqLen: number, batch: number, bytesPerVal: number, considerSliding: boolean, keepFrac = 1): number {
-  let tokens = 0;
-  for (const lt of model.layer_types) tokens += layerCap(lt, seqLen, model, considerSliding);
-  // 2 tensors (K and V) × tokens × kv heads × head dim × batch × bytes
-  return 2 * tokens * model.num_kv_heads * model.head_dim * batch * bytesPerVal * keepFrac;
+  const producers = model.num_layers - (model.num_kv_shared_layers ?? 0);
+  const values = model.layer_types.slice(0, producers).reduce((sum, lt) => {
+    const dim = lt === 'full_attention' ? model.global_head_dim ?? model.head_dim : model.head_dim;
+    return sum + layerCap(lt, seqLen, model, considerSliding) * dim;
+  }, 0);
+  return 2 * values * model.num_kv_heads * batch * bytesPerVal * keepFrac;
 }
 
 function fmtBytes(n: number): string {
   if (!Number.isFinite(n)) return '—';
-  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GB`;
-  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(2)} MB`;
-  if (n >= 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n >= 1024 ** 3) return `${(n / 1024 ** 3).toFixed(2)} GiB`;
+  if (n >= 1024 ** 2) return `${(n / 1024 ** 2).toFixed(2)} MiB`;
+  if (n >= 1024) return `${(n / 1024).toFixed(1)} KiB`;
   return `${Math.round(n)} B`;
 }
 
@@ -75,7 +79,7 @@ function fmtRope(v: number | null): string {
   return v >= 1e6 ? `1e${Math.round(Math.log10(v))}` : `${v}`;
 }
 
-export function ArchitecturePage() {
+export function ArchitecturePage({ active }: { active: boolean }) {
   const { t, lang, palette, models, modelsLoading, modelsError, activeModelId, setActiveModelId, refreshModels, pushToast } = useApp();
   const isFa = lang === 'fa';
   const [seqLen, setSeqLen] = useState(1024);
@@ -83,10 +87,12 @@ export function ArchitecturePage() {
   const [precision, setPrecision] = useState('bf16');
   const [keptPct, setKeptPct] = useState(20);
   const [considerSliding, setConsiderSliding] = useState(true);
+  const [layer, setLayer] = useState(0);
+  const [query, setQuery] = useState(0);
   const [unloading, setUnloading] = useState(false);
   const [actionError, setActionError] = useState<string | null>(null);
 
-  const model = models.find((m) => m.id === activeModelId) ?? models[0] ?? null;
+  const model = models.find(m => m.id === activeModelId && m.cached);
   const bytesPerVal = PRECISIONS.find((p) => p.id === precision)?.bytes ?? 2;
 
   const fullBytes = model ? kvBytes(model, seqLen, batch, bytesPerVal, considerSliding, 1) : 0;
@@ -123,15 +129,23 @@ export function ArchitecturePage() {
   if (modelsLoading && models.length === 0) {
     return <Card title={t('loading')}><div className="text-xs text-slate-500">{t('loading')}</div></Card>;
   }
-  if (modelsError && models.length === 0) {
+  if (modelsError) {
     return <ErrorBanner message={modelsError} onRetry={() => void refreshModels()} retryLabel={t('retry')} />;
   }
   if (!model) {
-    return <Card title={t('architecture_title')}><p className="text-xs text-slate-500">{t('findings_unavailable')}</p></Card>;
+    return <Card title={t('architecture_title')}>
+      <ErrorBanner message={`${t('no_cached')}. ${t('local_hint')}`} onRetry={refreshModels} retryLabel={t('refresh')} />
+      <ul className="flex flex-wrap gap-2 mt-4">{models.map(m => <li key={m.id}><Badge tone="amber">{m.name} · {t('not_cached')}</Badge></li>)}</ul>
+    </Card>;
   }
 
   const fullLayers = model.layer_types.filter((x) => x === 'full_attention').length;
   const slidingLayers = model.layer_types.filter((x) => x === 'sliding_attention').length;
+  const layerIndex = Math.min(layer, model.layer_types.length - 1);
+  const queryIndex = Math.min(query, model.num_heads - 1);
+  const shared = layerIndex >= model.num_layers - (model.num_kv_shared_layers ?? 0);
+  const linear = model.layer_types[layerIndex] === 'linear_attention';
+  const effectiveTokens = shared ? 0 : layerCap(model.layer_types[layerIndex], seqLen, model, considerSliding);
   const spec: { label: string; value: string; ltr?: boolean }[] = [
     { label: t('field_family'), value: isFa ? model.family_label_fa : model.family_label_en },
     { label: t('field_params'), value: `${model.params} · ${fmtParams(model.params_num)}` },
@@ -161,8 +175,10 @@ export function ArchitecturePage() {
             {t('architecture_title')}
           </span>
         }
-        subtitle={t('choose_model')}
+        subtitle={t('local_hint')}
         actions={
+          <>
+          <Button size="sm" loading={modelsLoading} onClick={refreshModels} icon={<RefreshCw size={14} />}>{t('refresh')}</Button>
           <Button
             size="sm"
             variant="outline"
@@ -173,6 +189,7 @@ export function ArchitecturePage() {
           >
             {isFa ? 'خالی‌کردن حافظهٔ مدل' : 'Unload model'}
           </Button>
+          </>
         }
       >
         <div className="grid sm:grid-cols-2 lg:grid-cols-4 gap-2">
@@ -181,6 +198,8 @@ export function ArchitecturePage() {
             return (
               <button
                 key={m.id}
+                disabled={!m.cached}
+                aria-pressed={active}
                 onClick={() => setActiveModelId(m.id)}
                 className={cx(
                   'text-start rounded-xl border p-3 transition cursor-pointer',
@@ -189,15 +208,16 @@ export function ArchitecturePage() {
                     : 'border-slate-800 bg-slate-950/50 text-slate-300 hover:border-slate-700',
                 )}
               >
-                <div className="flex items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="text-xs font-bold ltr-nums">{m.name}</span>
                   <span className="flex items-center gap-1">
                     {m.loaded && <Badge tone="green">{isFa ? 'بارگذاری‌شده' : 'loaded'}</Badge>}
+                    {!m.cached && <Badge tone="amber">{t('not_cached')}</Badge>}
                     <Badge tone={m.cached ? 'blue' : 'amber'}>{m.params}</Badge>
                   </span>
                 </div>
                 <div className="text-[10px] text-slate-500 mt-1">
-                  {m.num_layers} layers · {m.num_heads}/{m.num_kv_heads} heads · {m.head_dim}d
+                  {m.num_layers} {isFa ? 'لایه' : 'layers'} · {m.num_heads}/{m.num_kv_heads} {isFa ? 'سر' : 'heads'} · {m.head_dim}d
                 </div>
                 <div className="text-[10px] text-slate-400 mt-1 line-clamp-2" dir={isFa ? 'rtl' : 'ltr'}>
                   {isFa ? m.description_fa : m.description_en}
@@ -223,7 +243,7 @@ export function ArchitecturePage() {
           </div>
           <div className="flex flex-wrap gap-1.5 mt-3">
             {model.loaded && <Badge tone="green">● {isFa ? 'در حافظه' : 'in memory'}</Badge>}
-            <Badge tone={model.cached ? 'blue' : 'amber'}>{model.cached ? (isFa ? 'کش محلی موجود' : 'local cache') : (isFa ? 'نیازمند دانلود' : 'download needed')}</Badge>
+            <Badge tone="blue">{isFa ? 'در کش محلی' : 'Local cache'}</Badge>
             <Badge tone="slate">{model.family}</Badge>
             <Badge tone="slate">{model.tie_embeddings ? 'tied LM head' : 'untied LM head'}</Badge>
           </div>
@@ -236,16 +256,19 @@ export function ArchitecturePage() {
               {fullLayers} {t('layer_full')} · {slidingLayers} {t('layer_sliding')}
             </span>
           }
-          subtitle={model.sliding_window ? (isFa ? `پنجرهٔ لغزان Gemma3 = ${model.sliding_window} توکن (الگوی ۵:۱)` : `Gemma3 sliding window = ${model.sliding_window} tokens (5:1 pattern)`) : (isFa ? 'همهٔ لایه‌ها توجه کامل دارند (Qwen3)' : 'All layers use full causal attention (Qwen3)')}
+          subtitle={`${model.name} · ${t('field_sliding')}: ${model.sliding_window ?? '—'}`}
         >
           <div className="grid grid-cols-6 sm:grid-cols-8 md:grid-cols-10 gap-1.5">
             {model.layer_types.map((lt, i) => {
               const sliding = lt === 'sliding_attention';
               return (
-                <div
+                <button
                   key={i}
-                  title={`Layer ${i}: ${sliding ? 'sliding_attention' : 'full_attention'}`}
-                  className="rounded-lg border px-1 py-2 text-center"
+                  aria-label={`L${i} · ${lt}`}
+                  aria-pressed={i === layerIndex}
+                  onClick={() => setLayer(i)}
+                  title={`${i}: ${lt}`}
+                  className="rounded-lg border px-1 py-2 text-center aria-pressed:ring-2 aria-pressed:ring-white"
                   style={{
                     borderColor: sliding ? palette.warn : palette.accent,
                     background: sliding ? `${palette.warn}22` : `${palette.accent}22`,
@@ -253,9 +276,9 @@ export function ArchitecturePage() {
                 >
                   <div className="ltr-nums text-[10px] font-bold text-slate-100">{i}</div>
                   <div className="text-[8px] font-semibold" style={{ color: sliding ? palette.warn : palette.accent }}>
-                    {sliding ? 'S' : 'F'}
+                    {sliding ? 'S' : lt === 'full_attention' ? 'F' : 'R'}
                   </div>
-                </div>
+                </button>
               );
             })}
           </div>
@@ -264,9 +287,13 @@ export function ArchitecturePage() {
             <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded" style={{ background: `${palette.warn}55`, border: `1px solid ${palette.warn}` }} /> S = {t('layer_sliding')}</span>
           </div>
           <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/50 p-3 text-[11px] text-slate-400 leading-relaxed">
-            {isFa
-              ? `سرهای KV: ${model.num_kv_heads} در برابر ${model.num_heads} سر پرسش (ضریب ${model.group_size}×). هر سر KV بین ${model.group_size} سر پرسش مشترک است؛ به همین دلیل حافظهٔ KV این مدل ${model.group_size} برابر کمتر از MHA با همان تعداد سر پرسش است.`
-              : `KV heads: ${model.num_kv_heads} vs ${model.num_heads} query heads (${model.group_size}× sharing). Each KV head is shared by ${model.group_size} query heads, cutting KV memory by ${model.group_size}× versus MHA.`}
+            {linear ? <p>{isFa ? 'R: حالت بازگشتی است و در برآورد حافظهٔ KV حساب نمی‌شود.' : 'R: recurrent state, excluded from the KV estimate.'}</p> : <SelectField label={isFa ? 'سر پرسش در لایهٔ انتخاب‌شده' : 'Query head in selected layer'} value={queryIndex} onChange={e => setQuery(Number(e.target.value))}>
+              {Array.from({ length: model.num_heads }, (_, i) => <option key={i} value={i}>Q{i}</option>)}
+            </SelectField>}
+            <output className="block mt-3 space-y-1">
+              {!linear && <span dir="ltr" className="block font-mono text-indigo-200">L{layerIndex} · {model.layer_types[layerIndex]} · Q{queryIndex} → KV{Math.floor(queryIndex / model.group_size)} {shared && '(shared)'}</span>}
+              <span>{isFa ? 'طول مؤثر برای برآورد حافظهٔ این لایه' : 'Effective length for this layer estimate'}: {fmtInt(effectiveTokens)}</span>
+            </output>
           </div>
         </Card>
       </div>
@@ -295,7 +322,7 @@ export function ArchitecturePage() {
             checked={considerSliding}
             onChange={setConsiderSliding}
             label={isFa ? 'احتساب پنجرهٔ لغزان برای لایه‌های sliding' : 'Account for sliding-window caps on sliding layers'}
-            hint={isFa ? 'در Gemma3 هر لایهٔ لغزان حداکثر ۵۱۲ توکن نگه می‌دارد، حتی اگر طول دنباله بیشتر باشد.' : 'In Gemma3 each sliding layer stores at most 512 keys even for longer sequences.'}
+            hint={isFa ? 'در این برآورد، طول مؤثر هر لایهٔ لغزان به اندازهٔ پنجرهٔ همان مدل محدود می‌شود.' : 'Cap each sliding layer at its own model’s window in this estimate.'}
           />
         </div>
 
@@ -305,26 +332,28 @@ export function ArchitecturePage() {
           <StatCard label={t('kv_saved')} value={fmtBytes(fullBytes - keptBytes)} icon={<Sparkles className="w-3.5 h-3.5" />} accent={palette.warn} hint={`${100 - keptPct}% ${isFa ? 'آزادشده' : 'saved'}`} />
         </div>
 
-        <div className="h-[260px]">
+        <div className="overflow-x-auto" dir="ltr">
+          {active && <div className="h-[260px]" style={{ minWidth: 100 + compareData.length * 135 }}>
           <ResponsiveContainer width="100%" height="100%">
             <BarChart data={compareData} margin={{ top: 8, right: 8, left: 0, bottom: 0 }}>
               <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
               <XAxis dataKey="name" tick={{ fill: '#94a3b8', fontSize: 10 }} stroke="#334155" />
-              <YAxis unit=" MB" tick={{ fill: '#64748b', fontSize: 10 }} stroke="#334155" />
+              <YAxis unit=" MiB" width={82} tick={{ fill: '#94a3b8', fontSize: 10 }} stroke="#334155" />
               <Tooltip
                 contentStyle={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 12, fontSize: 11 }}
-                formatter={(value, name) => [`${Number(value ?? 0).toFixed(2)} MB`, String(name) === 'full' ? t('kv_full_memory') : t('kv_kept_memory')]}
+                formatter={(value, name) => [`${Number(value ?? 0).toFixed(2)} MiB`, String(name) === 'full' ? t('kv_full_memory') : t('kv_kept_memory')]}
               />
               <Legend wrapperStyle={{ fontSize: 11 }} formatter={(value) => (value === 'full' ? t('kv_full_memory') : t('kv_kept_memory'))} />
               <Bar dataKey="full" fill={palette.removed} radius={[4, 4, 0, 0]} isAnimationActive={false} />
               <Bar dataKey="kept" fill={palette.accent} radius={[4, 4, 0, 0]} isAnimationActive={false} />
             </BarChart>
           </ResponsiveContainer>
+          </div>}
         </div>
         <p className="text-[10px] text-slate-500 mt-2 leading-relaxed">
           {isFa
-            ? 'توجه: این محاسبه فقط حافظهٔ K/V را می‌سنجد؛ وزن‌های مدل، بافرهای فعال‌سازی و کش‌های موقت در آن نیامده‌اند. برای لایه‌های sliding، طول مؤثر هر لایه به پنجره محدود شده است.'
-            : 'Note: this counts only K/V storage; model weights, activations and temporary buffers are excluded. Sliding layers are capped by their window.'}
+            ? 'این برآورد فقط حجم داده‌های K و V را نشان می‌دهد، نه مصرف واقعی حافظه یا مقدار حافظهٔ آزادشده. ظرفیت بافر از پیش تخصیص‌یافته، وزن‌ها و حافظهٔ موقت در آن حساب نشده‌اند.'
+            : 'Estimated K/V payload only, not measured memory usage or savings. Excludes preallocated spare capacity, weights and temporary buffers.'}
         </p>
       </Card>
 
@@ -336,6 +365,8 @@ export function ArchitecturePage() {
             return (
               <button
                 key={m.id}
+                disabled={!m.cached}
+                aria-pressed={m.id === activeModelId}
                 onClick={() => setActiveModelId(m.id)}
                 className={cx(
                   'text-start rounded-xl border p-3 transition cursor-pointer',
@@ -346,6 +377,7 @@ export function ArchitecturePage() {
                   <Layers className="w-3.5 h-3.5 text-indigo-300" />
                   <span className="text-xs font-bold text-slate-100 ltr-nums">{m.name}</span>
                 </div>
+                {!m.cached && <Badge tone="amber">{t('not_cached')}</Badge>}
                 <div className="ltr-nums text-[11px] text-slate-300">{fmtBytes(full)} → <span style={{ color: palette.good }}>{fmtBytes(kept)}</span></div>
                 <div className="text-[10px] text-slate-500 mt-0.5">{m.num_layers}L · {m.num_kv_heads} KV heads · {m.head_dim}d</div>
               </button>

@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from typing import Any
 
+from .engine.extra_models import EXTRA_SPECS
+from .engine.hybrid_models import HYBRID_SPECS
+
 
 def _gemma_layers(n_layers: int, pattern: int = 6) -> list[str]:
     return [
@@ -123,6 +126,18 @@ MODEL_SPECS: dict[str, dict[str, Any]] = {
     },
 }
 
+for _suffix, _context in (("-Base", 32768), ("", 40960)):
+    _name = f"Qwen3-4B{_suffix}"
+    MODEL_SPECS[f"Qwen/{_name}"] = {
+        **MODEL_SPECS["Qwen/Qwen3-0.6B"], "id": f"Qwen/{_name}", "name": _name,
+        "params": "4B", "hidden_size": 2560, "intermediate_size": 9728,
+        "num_layers": 36, "num_heads": 32, "context_length": _context,
+        "layer_types": ["full_attention"] * 36,
+        "description_en": "Dense Qwen3, 36 layers, GQA 32/8 (appendix D).",
+        "description_fa": "مدل متراکم پیوست D با ۳۶ لایه، ۳۲ سر پرسش و ۸ سر کلید و مقدار.",
+    }
+MODEL_SPECS.update(EXTRA_SPECS)
+MODEL_SPECS.update(HYBRID_SPECS)
 DEFAULT_MODEL_ID = "Qwen/Qwen3-0.6B"
 
 
@@ -137,14 +152,17 @@ def estimate_params(spec: dict[str, Any]) -> int:
     vocab = int(spec["vocab_size"])
     q_dim = nh * hd
     kv_dim = nkv * hd
-    per_layer = (
-        emb * q_dim + emb * kv_dim * 2 + q_dim * emb  # q, k, v, o
-        + 2 * hd * 2  # q_norm + k_norm weights
-        + 2 * emb  # attention norms
-        + 3 * emb * inter  # SwiGLU / GeGLU projections
-    )
-    extra_norms = 2 * emb if spec["family"] == "gemma3" else emb
-    total = vocab * emb + layers * per_layer + extra_norms
+    family = spec["family"]
+    norms = (4 if family == "gemma3" else 1 if family == "tiny_aya" else 2) * emb
+    if family in {"qwen3", "gemma3", "qwen3_moe"}:
+        norms += 2 * hd
+    elif family == "olmo3":
+        norms += q_dim + kv_dim
+    ffn = 3 * emb * inter
+    if family == "qwen3_moe":
+        ffn = spec["num_experts"] * emb * (3 * spec["moe_intermediate_size"] + 1)
+    per_layer = 2 * emb * (q_dim + kv_dim) + norms + ffn
+    total = vocab * emb * (1 if spec["tie_embeddings"] else 2) + layers * per_layer + emb
     return int(total)
 
 
@@ -152,7 +170,7 @@ def spec_public(spec: dict[str, Any], cached: bool, loaded: bool) -> dict[str, A
     out = dict(spec)
     out["kv_ratio"] = round(spec["num_kv_heads"] / max(1, spec["num_heads"]), 4)
     out["group_size"] = max(1, spec["num_heads"] // max(1, spec["num_kv_heads"]))
-    out["params_num"] = estimate_params(spec)
+    out["params_num"] = spec.get("params_num") or estimate_params(spec)
     out["cached"] = cached
     out["loaded"] = loaded
     return out

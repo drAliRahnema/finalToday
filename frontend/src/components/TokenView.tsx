@@ -38,10 +38,10 @@ export function TokenView({
           {a11y.symbols && <span>★</span>}
           {isFa ? 'توکن sink' : 'Sink token'}
         </span>
-        <span className="inline-flex items-center gap-1.5">
+        {mode === 'oracle' && <span className="inline-flex items-center gap-1.5">
           <span className="w-3 h-3 rounded-sm border" style={{ background: palette.accent, borderColor: palette.accent }} />
           {isFa ? 'میزان اهمیت (رنگ پررنگ‌تر = مهم‌تر)' : 'Importance (darker = higher)'}
-        </span>
+        </span>}
         <span className="inline-flex items-center gap-1.5">
           {a11y.symbols ? <span className="text-emerald-300">✓</span> : <span className="w-3 h-3 rounded-full" style={{ background: palette.kept }} />}
           {isFa ? 'در مجموعهٔ نگه‌داشته' : 'In keep set'}
@@ -50,7 +50,7 @@ export function TokenView({
           {a11y.symbols ? <span className="text-slate-500">✗</span> : <span className="w-3 h-3 rounded-full" style={{ background: palette.removed }} />}
           {isFa ? 'حذف‌شده در سهمیه' : 'Removed at budget'}
         </span>
-        {mode === 'method' && method && (
+        {mode === 'method' && method?.has_scores && (
           <Badge tone="amber">{isFa ? 'رنگ = نمرهٔ روش' : 'Colour = method score'}</Badge>
         )}
       </div>
@@ -68,6 +68,8 @@ export function TokenView({
             <button
               key={tok.i}
               type="button"
+              aria-pressed={selected}
+              aria-label={`#${tok.i + 1} ${displayText(tok.text)} · ${kept ? (isFa ? 'حفظ شد' : 'kept') : (isFa ? 'حذف شد' : 'removed')} · KL ${tok.importance.toFixed(4)}`}
               onClick={() => onSelect?.(tok.i)}
               style={tokenChipStyle(palette, scoreRect, {
                 sink: tok.is_sink,
@@ -75,10 +77,10 @@ export function TokenView({
                 selected,
                 keep: kept,
               })}
-              title={`#${tok.i + 1} · ${tok.text} · imp=${tok.importance.toFixed(4)} · rank=${tok.rank}${tok.kept_by_oracle ? ' · kept' : ''}`}
+              title={`#${tok.i + 1} · ${tok.text} · KL=${tok.importance.toFixed(4)} · ${kept ? (isFa ? 'حفظ شد' : 'kept') : (isFa ? 'حذف شد' : 'removed')}`}
               className={cx(
                 'group inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs leading-snug transition-all cursor-pointer max-w-[260px]',
-                !kept && 'opacity-60',
+                !kept && 'border-dashed',
                 selected && 'ring-2',
               )}
             >

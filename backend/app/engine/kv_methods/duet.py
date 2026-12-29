@@ -2,10 +2,7 @@
 
 Wang et al., "DUET: You Don't Need Pre-computation for KV Cache Eviction",
 arXiv:2502.00507.  Official repo https://github.com/wangjiakeprime/DUET
-returned 404 (repo removed/unpublished) when checked on 2026-10-31 -- unlike
-this file, every other method in this package was code-verified against its
-official repo.  Following the kivi/palu precedent this is a DOCUMENTED
-APPROXIMATION written from the paper's published description only.
+was not available for verification. This is a paper-inspired approximation.
 
 PAPER DESCRIPTION (arXiv:2502.00507, verbatim design, not code-verified):
   A training-free, pre-computation-free eviction scheme with two components:
@@ -63,12 +60,13 @@ class DUET(EvictionMethod):
         self.bwd_w = bwd_w
 
     def select_keep_mask(self, ctx: LayerContext) -> SelectionResult:
-        a = ctx.attn.astype(np.float64)          # (H,S,S) causal rows sum 1
+        a = ctx.attn
         h, s = ctx.num_heads, ctx.seq_len
-        w = min(self.local_window, s)
+        w = max(0, min(self.local_window, ctx.observation_window, s))
 
         # forward: received attention per key token (head-mean colsum)
-        fwd = a.sum(axis=1).mean(axis=0)         # (S,)
+        received = a.sum(axis=1, dtype=np.float64)
+        fwd = received.mean(axis=0)
         # backward: mass row t sends to cols < t-w, bias-corrected by count
         rows = np.zeros((h, s), dtype=np.float64)
         cnt = np.zeros((h, s), dtype=np.float64)
@@ -84,42 +82,32 @@ class DUET(EvictionMethod):
 
         scores = self.fwd_w * _z(fwd) + self.bwd_w * _z(bwd)
         scores = np.clip(scores, 0.0, None)
-        scores_h = self.fwd_w * _z(a.sum(axis=1)) + self.bwd_w * _z(bwd_h)
+        scores_h = self.fwd_w * _z(received) + self.bwd_w * _z(bwd_h)
 
-        protect = self._sink_and_recent_mask(s, sink=min(ctx.sink_tokens, s),
-                                             recent=w)
+        protect = ctx.protected(w)
         # two-time-scale head grouping at the median long-range share
         pivotal = lr_h >= np.median(lr_h)
-        base = max(ctx.budget - w, 0)
-        pool = h * base
-        n_era = int((~pivotal).sum()) or 1
-        n_piv = int(pivotal.sum()) or 1
-        era_pool = max(int(round(pool * self.erasable_share)), n_era)
-        piv_pool = max(pool - era_pool, n_piv)
-        era_quota = max(era_pool // n_era, 1)
-        # pivotal quotas proportional to long-range share (largest-remainder)
+        pool = h * (ctx.capacity - int(protect.sum()))
+        n_era = int((~pivotal).sum())
+        era_pool = round(pool * self.erasable_share) if n_era else 0
         lr_p = np.maximum(lr_h[pivotal], 1e-12)
-        ideal = piv_pool * lr_p / lr_p.sum()
-        quotas_p = np.floor(ideal).astype(int)
-        rem = piv_pool - int(quotas_p.sum())
-        if rem > 0:
-            order = np.argsort(-(ideal - quotas_p))
-            quotas_p[order[:rem]] += 1
-        quotas = np.zeros(h, dtype=int)
-        quotas[pivotal] = np.maximum(quotas_p, 1)
-        quotas[~pivotal] = era_quota
+        ideal = np.full(h, era_pool / max(n_era, 1))
+        ideal[pivotal] = (pool - era_pool) * lr_p / lr_p.sum()
+        limit = s - int(protect.sum())
+        quotas = np.minimum(np.floor(ideal).astype(int), limit)
+        # Redistribute overflow from saturated heads as well as rounding residue.
+        while (left := pool - int(quotas.sum())) > 0:
+            available = np.flatnonzero(quotas < limit)
+            if left < available.size:
+                order = np.argsort((quotas - ideal)[available], kind="stable")
+                quotas[available[order[:left]]] += 1
+            else:
+                quotas[available] = np.minimum(limit, quotas[available] + left // available.size)
 
-        per_head = np.zeros((h, s), dtype=bool)
+        per_head = np.tile(protect, (h, 1))
         for hh in range(h):
-            per_head[hh] = self._topk_mask(scores_h[hh].copy(),
-                                           int(quotas[hh])) | protect
-
-        union = per_head.any(axis=0) | protect
-        if union.sum() > ctx.budget:
-            cand = np.where(protect, np.inf, scores)
-            keep_mask = self._topk_mask(cand, ctx.budget) | protect
-        else:
-            keep_mask = union
+            per_head[hh, ~protect] = self._topk_mask(scores_h[hh, ~protect], int(quotas[hh]))
+        keep_mask = self._project_heads(ctx, per_head, scores, protect)
 
         return SelectionResult(
             keep_mask=keep_mask,

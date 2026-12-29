@@ -46,10 +46,10 @@ from .base import EvictionMethod, LayerContext, SelectionResult, register
 @register("kvquant")
 class KVQuant(EvictionMethod):
     description = (
-        "Official 1% dense-and-sparse mask (99.5/0.5 per-channel percentile "
+        "KVQuant proxy (99.5/0.5 per-channel percentile "
         "thresholds, trimmed-range renormalisation, |x|>1 -> sparse fp16; "
         "sparsity 0.99) per (head, channel); token score = summed sparse "
-        "severity; first-4 attention-sink tokens kept in fp16."
+        "severity; reserve up to four sink positions, no precision change."
     )
     source = (
         "Hooper et al. 2024, NeurIPS -- github.com/squeezeailab/kvquant "
@@ -77,8 +77,9 @@ class KVQuant(EvictionMethod):
         """
         x = ctx.keys.astype(np.float64)                        # (H, L, D)
         t = 1.0 - (1.0 - self.sparsity_threshold) / 2.0
-        upper = np.percentile(x, 100.0 * t, axis=1, keepdims=True)   # (H,1,D)
-        lower = np.percentile(x, 100.0 * (1.0 - t), axis=1, keepdims=True)
+        # One percentile call for both symmetric thresholds (same axes as two calls).
+        both = np.percentile(x, [100.0 * (1.0 - t), 100.0 * t], axis=1, keepdims=True)
+        lower, upper = both[0], both[1]
         zp = (upper + lower) / 2.0
         d = np.maximum((upper - lower) / 2.0, 1e-8)
         prov = np.abs(x - zp) / d > 1.0                        # (H,L,D) mask
@@ -95,7 +96,7 @@ class KVQuant(EvictionMethod):
     def select_keep_mask(self, ctx: LayerContext) -> SelectionResult:
         scores = self._sparse_severity(ctx)
 
-        sink_keep = min(self.sink_keep, ctx.seq_len)
+        sink_keep = min(self.sink_keep, ctx.capacity, max(ctx.sink_tokens, 0))
         sink_mask = np.zeros(ctx.seq_len, dtype=bool)
         sink_mask[:sink_keep] = True
 

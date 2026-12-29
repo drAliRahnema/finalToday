@@ -27,7 +27,7 @@ we keep more of their hard-to-recover tokens full-dim).
 
 from __future__ import annotations
 
-import math
+import logging
 
 import numpy as np
 
@@ -39,7 +39,7 @@ class PALU(EvictionMethod):
     description = (
         "Approximate PALU eviction proxy: each head-group's keys are projected "
         "onto a shared low-rank subspace (medium-grained G-LRD pooling); ranks "
-        "allocated per group by the official fisher rank_search formula "
+        "allocated per group by a variance-based approximation "
         "(proportional to group information, floor + largest-remainder top-up, "
         "capped at the group rank).  Kept tokens = sink prefix + the key "
         "vectors the low-rank subspaces recover worst (largest residual)."
@@ -57,39 +57,20 @@ class PALU(EvictionMethod):
         self.group_size = max(1, int(group_size))
         self.sink_keep = max(0, int(sink_keep))
 
-    def _group_ranks(self, infos: list) -> list:
-        """Official fisher rank_search allocation (palu/rank_search.py):
-        ``rank_float_g = target_rank * fisher_g / fisher_sum`` -> floor (capped
-        at the group dim), then one-by-one top-up to the target in decreasing
-        order of (rank_float - assigned) -- largest remainder.  ``fisher_g`` is
-        replaced by the group's key information proxy (mean feature variance,
-        Fisher's expected-squared-gradient surrogate on calibrated activations).
-        """
-        n_g = len(infos)
-        # official: lr_group_dims = group_size*head_dim per group; target_rank =
-        # total_rank * param_ratio_target over ALL groups of the module
-        cap = max(1, int(self.group_size * self.svd_rank_cap))
-        target = self.rank_frac * cap * n_g
-        total = sum(infos) + 1e-12
-        floats = [target * f / total for f in infos]
-        ranks = [min(cap, int(fl)) for fl in floats]
-        order = sorted(range(n_g), key=lambda i: floats[i] - ranks[i],
-                       reverse=True)
-        dif = int(round(target - sum(ranks)))
-        while dif > 0:
-            progressed = False
-            for i in order:
-                if ranks[i] < cap:
-                    ranks[i] += 1
-                    dif -= 1
-                    progressed = True
-                    if dif == 0:
-                        break
-            if not progressed:
-                break
-        return [max(1, r) for r in ranks]
+    def _group_ranks(self, infos: list[float], caps: list[int]) -> list[int]:
+        """Allocate ranks by variance within each matrix's actual SVD dimensions."""
+        target = max(len(caps), round(self.rank_frac * sum(caps)))
+        ranks = [1] * len(caps)
+        weights = np.asarray(infos, dtype=np.float64)
+        weights = weights if weights.sum() else np.ones_like(weights)
+        ideal = target * weights / weights.sum()
+        for _ in range(target - len(caps)):
+            eligible = (i for i, cap in enumerate(caps) if ranks[i] < cap)
+            best = max(eligible, key=lambda i: ideal[i] - ranks[i])
+            ranks[best] += 1
+        return ranks
 
-    def _low_rank_residual(self, ctx: LayerContext):
+    def _low_rank_residual(self, ctx: LayerContext) -> tuple[np.ndarray, list[int]]:
         """Per-position key energy NOT captured by the head group's low-rank
         subspace: for each group of `group_size` heads (medium-grained pooling)
         we pool the group's keys into one matrix, project it onto the group's
@@ -99,23 +80,27 @@ class PALU(EvictionMethod):
         the entry a limited full-precision budget should keep."""
         keys = ctx.keys                                  # (H, L, D)
         H, L, D = keys.shape
-        self.svd_rank_cap = D
         groups = [keys[g0:g0 + self.group_size].reshape(-1, D)
                   for g0 in range(0, H, self.group_size)]
         # per-group information proxy: mean per-feature variance over tokens
         infos = [float(np.var(g, axis=0).mean()) for g in groups]
-        ranks = self._group_ranks(infos)
+        # Heads are stacked as rows, not concatenated as feature columns.
+        ranks = self._group_ranks(infos, [min(g.shape) for g in groups])
         res = np.zeros(L)
-        for k_g, r, g0 in zip(groups, ranks, range(0, H, self.group_size)):
-            r = min(r, D)
+        for group, (k_g, r) in enumerate(zip(groups, ranks, strict=True)):
+            if r == min(k_g.shape):
+                continue  # full rank has zero residual, not numerical noise
             try:
-                # exact reference path: numpy SVD (fast: ~20 ms for 1536 x 128)
-                _u, _s, vh = np.linalg.svd(k_g, full_matrices=False)
-                Vr = vh[:r]
+                # Same top-r right-singular subspace as SVD, obtained from the
+                # small D x D Gram matrix: about eight times fewer FLOPs per group.
+                gram = k_g.T @ k_g
+                _vals, vecs = np.linalg.eigh(gram)
+                Vr = vecs[:, -r:].T
             except np.linalg.LinAlgError:
-                res += np.linalg.norm(keys[g0:], axis=-1).sum(axis=(0, 1))
+                logging.getLogger(__name__).warning("PALU eigendecomposition failed for group %d; using row norms", group)
+                res += np.linalg.norm(k_g, axis=1).reshape(-1, L).sum(axis=0)
                 continue
-            proj = k_g @ (Vr.T @ Vr)
+            proj = (k_g @ Vr.T) @ Vr
             r_g = np.linalg.norm(k_g - proj, axis=1).reshape(-1, L)
             res += r_g.sum(axis=0)                       # accumulate residual
         res = res / max(1, len(groups))
@@ -124,7 +109,7 @@ class PALU(EvictionMethod):
     def select_keep_mask(self, ctx: LayerContext) -> SelectionResult:
         scores, ranks = self._low_rank_residual(ctx)   # (L,), per-group ranks
 
-        sink_keep = min(self.sink_keep, ctx.seq_len)
+        sink_keep = min(self.sink_keep, ctx.capacity, max(ctx.sink_tokens, 0))
         sink_mask = np.zeros(ctx.seq_len, dtype=bool)
         sink_mask[:sink_keep] = True
 

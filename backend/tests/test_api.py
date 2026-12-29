@@ -35,10 +35,11 @@ def test_catalog_endpoints(client):
 
     cfg = client.get("/api/config").json()
     assert cfg["protocol"]["intervention"] == "remove_gap"
-    assert cfg["limits"]["m"][1] >= 16
+    assert cfg["limits"]["m"][1] == 100
 
     models = client.get("/api/models").json()
-    assert len(models) == 4
+    assert len(models) == 16
+    assert {"references", "runs"} <= client.get("/api/evidence").json().keys()
     ids = {m["id"] for m in models}
     assert {"Qwen/Qwen3-0.6B", "google/gemma-3-270m"} <= ids
     for m in models:
@@ -52,6 +53,13 @@ def test_catalog_endpoints(client):
     assert {"h2o", "snapkv", "full_kv", "streaming_llm", "pyramidkv", "adakv"} <= names
     for m in methods:
         assert m["group"] and m["group_color"].startswith("#")
+
+
+def test_default_horizon_is_100() -> None:
+    from app.schemas import RunRequest
+
+    request = RunRequest(dataset_idx=0, model_id="Qwen/Qwen3-0.6B")
+    assert request.m == 100
 
 
 def test_datasets(client):

@@ -22,23 +22,9 @@ allocate full precision exactly where KIVI would need it most --
     heavily attended to is the worst candidate for precision loss, so it is the
     first a limited full-precision budget should protect.
 
-The per-channel key reconstruction error matches the official ``jy-yuan/KIVI``
-``AsymGroupedQuantizerByChannel`` EXACTLY (models/utils_quant.py, clone
-jy-yuan/KIVI@876b4d2 verified 2026-10-31): the official computes
-``max/min(dim=-2)`` -> ONE asymmetric min/max scale per channel shared across
-``seq_len``; ``_quant_error_uniform(..., axis=0)`` below computes the same
-per-column min/max over the position axis, and min/max along positions is
-per-column regardless of how the column axis is chunked, so ``channel_group``
-is decorative for the KEY axis (kept for parity with the official
-``group_size`` argument, default 64).  Official eval defaults: ``k_bits =
-v_bits = 2``, ``group_size = 64``, plus ``residual_length`` recent fp16 tokens
-(README config example).  The *value* (per-token) axis is not reconstructed
-here because ``LayerContext`` carries only a key proxy and no separate V
-tensor; only the per-channel **key** axis is modelled -- the axis KIVI
-quantizes along channels.  Everything not kept would sit in KIVI's
-low-precision (2bit) tail.  Swap ``select_keep_mask`` for a genuine 2-bit
-KIVI pass if you have the real package installed -- the rest of the pipeline
-is unchanged.
+Use one range per channel across prompt positions. ``channel_group`` only
+chunks the calculation. No value quantization, packing or low-bit tail is
+implemented. The attention weighting is specific to this benchmark.
 """
 
 from __future__ import annotations
@@ -66,8 +52,7 @@ class KIVI(EvictionMethod):
         "Approximate KIVI eviction proxy: treats the token budget as the "
         "full-precision budget and keeps the recent residual window plus the "
         "tokens whose per-channel 2-bit key reconstruction error (x attention "
-        "received) is largest -- the entries KIVI protects with its "
-        "per-channel/key, per-token/value 2bit scheme."
+        "received) is largest. Does not quantize or retain values."
     )
     source = (
         "Liu et al. 2024, ICML -- github.com/jy-yuan/KIVI "
@@ -85,7 +70,7 @@ class KIVI(EvictionMethod):
 
     def _key_quant_error(self, ctx: LayerContext) -> np.ndarray:
         """Per-position full-precision need from KIVI's per-channel key
-        quantization: one min/max range per (head, channel-group) over ALL
+        quantization: one min/max range per (head, channel) over ALL
         positions, then each token's squared 2-bit error summed over channels."""
         seq_len = ctx.seq_len
         key_err = np.zeros(seq_len)

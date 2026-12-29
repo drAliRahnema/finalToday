@@ -13,7 +13,6 @@ import {
   ArrowLeft,
   BarChart3,
   Clock3,
-  Download,
   Feather,
   FlaskConical,
   Hash,
@@ -28,6 +27,7 @@ import {
 import { ConfigPanel, buildRunRequest, configFromJob, defaultRunConfig } from '../components/ConfigPanel';
 import type { RunConfigState } from '../components/ConfigPanel';
 import { TokenView } from '../components/TokenView';
+import { ResultDownloads } from '../components/ResultDownloads';
 import {
   Badge,
   Button,
@@ -45,24 +45,22 @@ import {
 import { useApp } from '../context/AppContext';
 import { useRunJob } from '../hooks/useRunJob';
 import { heatColor } from '../lib/a11y';
-import { api } from '../lib/api';
-import { categoryLabel, downloadText, stageLabel } from '../lib/format';
-import type { DatasetList, JobDetail, MethodRow, TokenRow } from '../types';
+import { categoryLabel, stageLabel } from '../lib/format';
+import type { JobDetail, MethodRow, TokenRow } from '../types';
 
 type TokenFilter = 'all' | 'kept' | 'removed' | 'sink' | 'top';
 
 export function PlaygroundPage({
+  active,
   initialRun,
   onSendToBenchmark,
 }: {
+  active: boolean;
   initialRun?: JobDetail | null;
   onSendToBenchmark?: (job: JobDetail) => void;
 }) {
   const { t, lang, a11y, palette, activeModelId, pushToast } = useApp();
   const isFa = lang === 'fa';
-  const [datasets, setDatasets] = useState<DatasetList | null>(null);
-  const [datasetsLoading, setDatasetsLoading] = useState(true);
-  const [datasetsError, setDatasetsError] = useState<string | null>(null);
   const [config, setConfig] = useState<RunConfigState>(() =>
     initialRun ? configFromJob(initialRun) : defaultRunConfig('oracle'),
   );
@@ -72,34 +70,16 @@ export function PlaygroundPage({
   const { job, error, creating, start, cancel, loadExisting } = useRunJob();
   const prevStatus = useRef<string | null>(null);
 
-  // load dataset catalog once
-  useEffect(() => {
-    let live = true;
-    api
-      .datasets()
-      .then((d) => {
-        if (live) setDatasets(d);
-      })
-      .catch((err) => {
-        if (live) setDatasetsError(err instanceof Error ? err.message : 'failed to load datasets');
-      })
-      .finally(() => {
-        if (live) setDatasetsLoading(false);
-      });
-    return () => {
-      live = false;
-    };
-  }, []);
-
   // load a run passed from the history tab
   useEffect(() => {
     if (initialRun) {
       setConfig(configFromJob(initialRun));
       setSelectedIndex(null);
+      setTokenFilter('all');
+      prevStatus.current = initialRun.status;
       loadExisting(initialRun);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialRun?.id]);
+  }, [initialRun, loadExisting]);
 
   // toast on job completion transitions
   useEffect(() => {
@@ -175,14 +155,6 @@ export function PlaygroundPage({
 
   const methodsPreview: MethodRow[] = result?.methods ? [...result.methods].sort((a, b) => (b.spearman ?? -9) - (a.spearman ?? -9)).slice(0, 6) : [];
 
-  const exportJson = () => {
-    if (!result || !job) return;
-    downloadText(
-      `futurekl_${job.id}_${result.model.name.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`,
-      JSON.stringify(result, null, 2),
-    );
-  };
-
   const tokenFilters: { id: TokenFilter; label: string }[] = [
     { id: 'all', label: t('filter_all') },
     { id: 'kept', label: t('filter_kept') },
@@ -193,20 +165,17 @@ export function PlaygroundPage({
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-[350px_minmax(0,1fr)] gap-5 items-start">
-      <div className="xl:sticky xl:top-[132px]">
-        <ConfigPanel
+      <div className="min-w-0 xl:sticky xl:top-[132px] xl:max-h-[calc(100dvh-148px)] xl:overflow-y-auto">
+        {active && <ConfigPanel
           config={config}
           setConfig={setConfig}
-          datasets={datasets}
-          datasetsLoading={datasetsLoading}
-          datasetsError={datasetsError}
           running={running}
           job={job}
           error={error}
           onRun={onRun}
           onCancel={() => void cancel()}
           onReset={() => setConfig(defaultRunConfig('oracle'))}
-        />
+        />}
       </div>
 
       <div className="space-y-5 min-w-0">
@@ -262,7 +231,7 @@ export function PlaygroundPage({
           <>
             {/* header badges */}
             <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="violet">{result.protocol.label}</Badge>
+              <Badge tone="violet">{result.protocol.intervention} · schema {result.schema}</Badge>
               <Badge tone="blue">{result.model.name} · {result.model.params}</Badge>
               <Badge tone="green">{result.model.dtype} on {result.model.device}</Badge>
               {result.prompt.source.kind === 'dataset' ? (
@@ -278,21 +247,20 @@ export function PlaygroundPage({
                   {t('job_id')}: {job.id}
                 </span>
               )}
-              <div className="ms-auto flex items-center gap-2">
+              <div className="ms-auto flex flex-wrap items-center gap-2">
                 {result.methods && job && onSendToBenchmark && (
                   <Button size="sm" variant="secondary" icon={<ArrowLeft className="w-3.5 h-3.5" />} onClick={() => onSendToBenchmark(job)}>
                     {isFa ? 'جدول کامل ۲۵ روش' : 'Full 25-method table'}
                   </Button>
                 )}
-                <Button size="sm" variant="outline" icon={<Download className="w-3.5 h-3.5" />} onClick={exportJson}>
-                  {t('export_json')}
-                </Button>
+                {job && <ResultDownloads id={job.id} result={result} />}
               </div>
             </div>
+            {result.schema < 2 && <InfoNote tone="warn">{t('legacy_result')}</InfoNote>}
 
             {/* stats */}
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5">
-              <StatCard label={t('tokens_count')} value={fmtInt(result.protocol.horizon_used ? result.tokens.length : result.tokens.length)} icon={<Hash className="w-3.5 h-3.5" />} accent={palette.accent} hint={result.prompt.truncated ? t('max_tokens') : undefined} />
+              <StatCard label={t('tokens_count')} value={fmtInt(result.tokens.length)} icon={<Hash className="w-3.5 h-3.5" />} accent={palette.accent} hint={result.prompt.truncated ? t('max_tokens') : undefined} />
               <StatCard label={t('m_eff')} value={`${result.protocol.m_eff} / ${result.protocol.horizon_used}`} icon={<Layers className="w-3.5 h-3.5" />} accent={palette.accent2} hint={`m = ${result.protocol.horizon_requested}`} />
               <StatCard label={t('kept_count')} value={`${result.protocol.oracle_kept_count} / ${result.protocol.budget}`} icon={<Target className="w-3.5 h-3.5" />} accent={palette.good} hint={`${t('budget_frac')}: ${fmtPct(result.protocol.frac, 0)} · sink=${result.protocol.sink}`} />
               <StatCard label={t('total_imp')} value={fmtNum(result.oracle.total, 3)} icon={<Thermometer className="w-3.5 h-3.5" />} accent={palette.warn} hint={`mean = ${fmtNum(result.oracle.mean, 4)}`} />
@@ -322,7 +290,7 @@ export function PlaygroundPage({
                   <span className="text-xs text-slate-500">{isFa ? 'ادامه‌ای تولید نشد.' : 'No continuation generated.'}</span>
                 )}
               </div>
-              <pre className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-[11px] text-slate-300 whitespace-pre-wrap break-words max-h-32 overflow-y-auto">
+              <pre dir="auto" className="rounded-xl border border-slate-800 bg-slate-950/70 p-3 text-[11px] text-slate-300 whitespace-pre-wrap break-words max-h-32 overflow-y-auto">
                 {result.continuation.text || '—'}
               </pre>
             </Card>
@@ -341,6 +309,7 @@ export function PlaygroundPage({
                   {tokenFilters.map((f) => (
                     <button
                       key={f.id}
+                      aria-pressed={tokenFilter === f.id}
                       onClick={() => setTokenFilter(f.id)}
                       className={cx(
                         'px-2 py-1 rounded-lg text-[10px] font-semibold border transition cursor-pointer',
@@ -407,7 +376,7 @@ export function PlaygroundPage({
                     </div>
                     <div>
                       <div className="text-[10px] text-slate-500 mb-1">{t('divergence_heatmap')} — KL[{selectedToken.i + 1}, k]</div>
-                      <div className="flex items-end gap-1 h-16">
+                      <div className="flex items-end gap-1 h-20 overflow-x-auto" dir="ltr">
                         {(result.oracle.diffs[selectedToken.i] || []).slice(0, Math.max(1, result.protocol.m_eff)).map((v, k) => {
                           const rowMax = Math.max(1e-9, ...(result.oracle.diffs[selectedToken.i] || []).slice(0, result.protocol.m_eff));
                           return (
@@ -432,11 +401,11 @@ export function PlaygroundPage({
             {/* charts */}
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
               <Card title={t('importance_curve')} subtitle={isFa ? 'ارتفاع میله = جمع KL؛ رنگ = توکن sink / نگه‌داشته / حذف‌شده' : 'Bar height = summed KL; colour = sink / kept / removed'}>
-                <div className="h-[230px]">
-                  <ResponsiveContainer width="100%" height="100%">
+                <div className="h-[230px]" dir="ltr">
+                  {active && <ResponsiveContainer width="100%" height="100%">
                     <BarChart data={chartData} margin={{ top: 8, right: 8, left: -18, bottom: 0 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
-                      <XAxis dataKey="pos" tick={{ fill: '#64748b', fontSize: 10 }} stroke="#334155" />
+                      <XAxis dataKey="pos" tickFormatter={p => String(Number(p) + 1)} tick={{ fill: '#94a3b8', fontSize: 10 }} stroke="#334155" />
                       <YAxis tick={{ fill: '#64748b', fontSize: 10 }} stroke="#334155" />
                       <Tooltip
                         contentStyle={{ background: '#0f172a', border: '1px solid #334155', borderRadius: 12, fontSize: 11 }}
@@ -450,7 +419,7 @@ export function PlaygroundPage({
                         ))}
                       </Bar>
                     </BarChart>
-                  </ResponsiveContainer>
+                  </ResponsiveContainer>}
                 </div>
                 <div className="flex items-center gap-4 text-[10px] text-slate-500 mt-1 flex-wrap">
                   <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-sm" style={{ background: palette.sink }} /> sink</span>
@@ -477,15 +446,16 @@ export function PlaygroundPage({
                   <div className="space-y-1">
                     {heatRows.tokens.map((tok) => (
                       <div key={tok.i} className="flex items-center gap-1.5">
-                        <span
+                        <button
                           className="w-28 shrink-0 truncate text-[10px] text-slate-400 text-end cursor-pointer hover:text-white"
+                          aria-pressed={selectedIndex === tok.i}
                           title={`#${tok.i + 1} ${tok.text}`}
                           onClick={() => setSelectedIndex(tok.i)}
                           dir="auto"
                         >
-                          {tok.text === '\n' ? '⏎' : tok.text}
-                        </span>
-                        <div className="flex gap-0.5">
+                          #{tok.i + 1} {tok.text === '\n' ? '⏎' : tok.text}
+                        </button>
+                        <div className="flex gap-0.5 shrink-0" dir="ltr">
                           {Array.from({ length: heatRows.mEff }).map((_, k) => {
                             const v = result.oracle.diffs[tok.i]?.[k] ?? 0;
                             return (
@@ -527,7 +497,7 @@ export function PlaygroundPage({
                           className="border-b border-slate-800/50 hover:bg-slate-800/40 cursor-pointer"
                         >
                           <td className="py-1.5 pe-2 ltr-nums text-slate-500">{tok.rank}</td>
-                          <td className="py-1.5 pe-2 max-w-[180px] truncate" dir="auto">{tok.text === '\n' ? '⏎' : tok.text}</td>
+                          <td className="py-1.5 pe-2 max-w-[180px] truncate" dir="auto"><button aria-pressed={selectedIndex === tok.i} onClick={() => setSelectedIndex(tok.i)}>#{tok.i + 1} {tok.text === '\n' ? '⏎' : tok.text}</button></td>
                           <td className="py-1.5 pe-2 ltr-nums text-amber-300 font-semibold">{fmtNum(tok.importance, 4)}</td>
                           <td className="py-1.5">
                             <Badge tone={tok.kept_by_oracle ? 'green' : 'slate'}>
@@ -566,7 +536,7 @@ export function PlaygroundPage({
                         </tbody>
                       </table>
                     </div>
-                    <p className="text-[10px] text-slate-500 mt-2">{t('select_method_hint')}</p>
+                    {job && onSendToBenchmark && <Button size="sm" className="mt-2" onClick={() => onSendToBenchmark(job)}>{t('method_table')}</Button>}
                   </>
                 ) : (
                   <div className="flex flex-col items-start gap-2">

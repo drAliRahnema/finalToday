@@ -1,6 +1,7 @@
 """Model loading/caching service for the clean-room scratch models."""
 from __future__ import annotations
 
+import gc
 import logging
 import threading
 from collections import OrderedDict
@@ -17,7 +18,6 @@ log = logging.getLogger(__name__)
 
 _lock = threading.RLock()
 _models: "OrderedDict[str, dict[str, Any]]" = OrderedDict()
-_cached_flags: dict[str, bool] = {}
 
 
 def resolve_device() -> str:
@@ -28,18 +28,11 @@ def resolve_device() -> str:
 
 
 def is_model_cached(model_id: str) -> bool:
-    if model_id in _cached_flags:
-        return _cached_flags[model_id]
-    cached = False
     try:
-        from huggingface_hub import snapshot_download
-
-        snapshot_download(model_id, local_files_only=True)
-        cached = True
-    except Exception:
-        cached = False
-    _cached_flags[model_id] = cached
-    return cached
+        resolve_model_dir(model_id)
+    except (OSError, ValueError, KeyError):
+        return False
+    return True
 
 
 def loaded_ids() -> list[str]:
@@ -77,14 +70,23 @@ def load_model_bundle(model_id: str) -> dict[str, Any]:
 
         device = resolve_device()
         dtype = _dtype_for(model_id, device)
+        max_cache = max(1, int(get_settings().max_model_cache))
+        while len(_models) >= max_cache:
+            unload(next(iter(_models)))
+        if device.startswith("cuda"):
+            free, _ = torch.cuda.mem_get_info(device)
+            required = model_info(model_id)["params_num"] * dtype.itemsize
+            if required >= free:
+                raise MemoryError(f"{model_id}: weights need about {required / 2**30:.1f} GiB; "
+                                  f"only {free / 2**30:.1f} GiB free on {device}")
         log.info("loading model %s on %s (%s)", model_id, device, dtype)
         model, _cfg = load_model(model_id, dtype=dtype)
         model.to(device)
         model.eval()
-        model_dir = Path(getattr(model, "model_dir", resolve_model_dir(model_id)))
+        model_dir = Path(model.model_dir)
         from transformers import AutoTokenizer
 
-        tokenizer = AutoTokenizer.from_pretrained(str(model_dir))
+        tokenizer = AutoTokenizer.from_pretrained(str(model_dir), local_files_only=True)
         bundle = {
             "model": model,
             "tokenizer": tokenizer,
@@ -94,16 +96,7 @@ def load_model_bundle(model_id: str) -> dict[str, Any]:
             "dtype": str(dtype).replace("torch.", ""),
         }
 
-        max_cache = max(1, int(get_settings().max_model_cache))
-        while len(_models) >= max_cache:
-            old_id, _old = _models.popitem(last=False)
-            log.info("evicting model %s from cache", old_id)
-            try:
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
         _models[model_id] = bundle
-        _cached_flags[model_id] = True
         return bundle
 
 
@@ -114,6 +107,8 @@ def unload(model_id: Optional[str] = None) -> list[str]:
             _models.clear()
         else:
             removed = [model_id] if _models.pop(model_id, None) is not None else []
+        # Release cyclic references (e.g. module closures) before returning unused CUDA blocks.
+        gc.collect()
         try:
             torch.cuda.empty_cache()
         except Exception:
@@ -127,6 +122,8 @@ def model_payload(bundle: dict[str, Any]) -> dict[str, Any]:
         "id": spec["id"],
         "name": spec["name"],
         "family": spec["family"],
+        "snapshot": bundle["model_dir"].name,
+        "policy_layers": bundle["model"].n_layers,
         "params": spec["params"],
         "num_layers": spec["num_layers"],
         "num_heads": spec["num_heads"],

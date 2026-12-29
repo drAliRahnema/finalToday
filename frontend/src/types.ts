@@ -70,6 +70,8 @@ export interface ModelInfo {
   num_heads: number;
   num_kv_heads: number;
   head_dim: number;
+  global_head_dim?: number | null;
+  num_kv_shared_layers?: number;
   vocab_size: number;
   context_length: number;
   rope_base: number;
@@ -267,6 +269,20 @@ export interface RunResult {
 export interface JobDetail extends JobSummary {
   result: RunResult | null;
   reused?: boolean;
+}
+
+export interface Evidence {
+  runs: Array<{
+    id: string;
+    model: string;
+    task: string;
+    dataset_idx: number | null;
+    m_eff: number;
+    methods: number;
+    runtime_s: number;
+    profile: string;
+  }>;
+  references: Array<{ name: string; status: string; error?: string | null }>;
 }
 
 export interface Findings {

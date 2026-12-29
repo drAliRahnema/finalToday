@@ -71,15 +71,14 @@ class KVpop(EvictionMethod):
         budget = int(min(max(ctx.budget, 0), s))
 
         # ---- Future-attention target: m_t = mean_{d >= t+w} A[d, t] ----
-        # mask_future[d, t] == 1  iff  d >= t + w  (strictly-future queries
-        # for column t).  Column sums of the causal matrix give p_{d->t}.
-        if s > w:
-            mask_future = np.tril(np.ones((s, s), dtype=np.float32), k=-w)
-        else:  # pragma: no cover - degenerate sequence
-            mask_future = np.zeros((s, s), dtype=np.float32)
-        colsum = np.einsum("hdt,dt->ht", ctx.attn, mask_future)  # (h, s)
-        count = mask_future.sum(axis=0)                     # (s,) = N_t
-        future = colsum / np.maximum(count, 1.0)[None, :]   # (h, s)
+        # Chunk the triangular mask so it never needs another full attention matrix.
+        colsum = np.zeros((h, s), dtype=np.float64)
+        positions = np.arange(s)
+        for start in range(w, s, 128):
+            queries = positions[start:start + 128]
+            eligible = queries[:, None] >= positions + w
+            colsum += ctx.attn[:, start:start + 128].sum(axis=1, where=eligible, dtype=np.float64)
+        future = colsum / np.maximum(s - positions - w, 1)
         # Positions with no future queries (t >= S - w) score 0 naturally.
 
         # ---- Eq. 3 raw utility + Eq. 5/20 effective (age-decayed) score ----
@@ -88,7 +87,7 @@ class KVpop(EvictionMethod):
         eff = raw + age[None, :] * np.log(self.gamma)       # rank at q = S-1
 
         # ---- Three-region cache: sink | candidates | recent window ----
-        sink = min(int(ctx.sink_tokens), s, budget)
+        sink = min(max(int(ctx.sink_tokens), 0), budget)
         free = max(budget - sink, 0)
         # Paper regime: the full window w is protected.  When the free
         # budget cannot leave a non-zero long-term quota (free <= w), the
@@ -107,9 +106,8 @@ class KVpop(EvictionMethod):
         if n_cand > 0 and k > 0:
             cand = eff[:, cand_lo:cand_hi]
             kk = min(k, n_cand)
-            top = np.argpartition(-cand, kk - 1, axis=1)[:, :kk]
-            rows = np.arange(h)[:, None]
-            per_head[rows, top + cand_lo] = True
+            for head in range(h):
+                per_head[head, cand_lo:cand_hi] = self._topk_mask(cand[head], kk)
 
         scores = eff.max(axis=0)
         # token-level reduction of the per-head teacher selections: sink and

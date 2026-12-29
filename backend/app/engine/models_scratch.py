@@ -140,7 +140,6 @@ class ScratchLM(nn.Module):
         super().__init__()
         self._qkv_out = None
         self._attn_out = None
-        self._cache_out = None
         self._logits_out = None
         self._hidden_out = None
 
@@ -149,7 +148,7 @@ class ScratchLM(nn.Module):
         raise NotImplementedError
 
     def _lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
-        return self.head(hidden)
+        return self.out_head(hidden)
 
     def forward(
         self,
@@ -175,9 +174,17 @@ class ScratchLM(nn.Module):
             x = inputs_embeds
             T = x.shape[1]
             B = x.shape[0]
+        if cache is None and return_cache:
+            cache = KVCache(self.n_layers)
         if position_ids is None:
             offset = cache.length if cache is not None else 0
             position_ids = torch.arange(offset, offset + T, device=x.device)[None].expand(B, T)
+            if cache is not None and offset and cache.pos is not None:
+                position_ids = cache.pos[:, -1:] + torch.arange(1, T + 1, device=x.device)
+        if cache is not None and cache.window_size and cache.length + T > cache.window_size:
+            if T > cache.window_size:
+                raise ValueError("input chunk exceeds cache window")
+            cache._shift_overflow(cache.length + T - cache.window_size)
         if position_ids.shape[1] != T:
             raise ValueError("position_ids length mismatch")
 
@@ -186,10 +193,6 @@ class ScratchLM(nn.Module):
             capture["attn"] = []
         if return_qkv:
             capture["qkv"] = []
-        out_cache = KVCache(self.n_layers) if (return_cache or cache is not None) else None
-        if cache is not None and out_cache is not None:
-            out_cache.prefill_len = cache.length  # type: ignore[attr-defined]
-
         x = self._run_blocks(x, position_ids, cache, block_keys, capture, return_cache or cache is not None)
         x = self.final_norm(x)
         if return_hidden:
@@ -201,8 +204,8 @@ class ScratchLM(nn.Module):
         logits = self._lm_head(hidden)
 
         res = {"logits": logits}
-        if out_cache is not None:
-            res["cache"] = out_cache
+        if cache is not None:
+            res["cache"] = cache
         if return_attn:
             res["attn"] = capture["attn"]
         if return_qkv:
@@ -294,18 +297,14 @@ class GPT2Model(ScratchLM):
         self.wpe = nn.Embedding(cfg["context_length"], self.d)
         self.h = nn.ModuleList([GPT2Block(self.d, self.n_heads) for _ in range(self.n_layers)])
         self.ln_f = LayerNorm(self.d, eps=1e-5)
-        self.final_norm = nn.Identity()
-        self.head = lambda h: F.linear(h, self.wte.weight)
+        self.final_norm = self.ln_f
         self.to(dtype)
+
+    def _lm_head(self, hidden: torch.Tensor) -> torch.Tensor:
+        return F.linear(hidden, self.wte.weight)
 
     def _embed(self, ids):
         return self.wte(ids)
-
-    def forward(self, *args, **kwargs):
-        res = super().forward(*args, **kwargs)
-        if "cache" in res:
-            res["cache"] = self._cache_out
-        return res
 
     def _run_blocks(self, x, position_ids, cache, block_keys, capture, use_cache):
         B, T, _ = x.shape
@@ -332,7 +331,7 @@ class GPT2Model(ScratchLM):
             x = blk(x, allowed_i, None, c, i, capture)
         if c is not None:
             c.length = t_k
-        self._cache_out = c
+            c.pos = position_ids if c.pos is None else torch.cat((c.pos, position_ids), dim=1)
         return x
 
 
@@ -440,7 +439,6 @@ class Qwen3Model(ScratchLM):
         self.out_head = nn.Linear(cfg["emb_dim"], cfg["vocab_size"], bias=False, dtype=dt)
         if self.tied_lm_head:
             self.out_head.weight = self.tok_emb.weight
-        self.head = lambda h: self.out_head(h)
         self.inv_freq = rope_inv_freq(self.head_dim, cfg.get("rope_base", 1_000_000.0))
         self.register_buffer("_inv_freq_buf", self.inv_freq, persistent=False)
 
@@ -461,14 +459,8 @@ class Qwen3Model(ScratchLM):
             x = blk(x, allowed_i, c, i, cos, sin, capture)
         if c is not None:
             c.length = t_k
-        self._cache_out = c
+            c.pos = position_ids if c.pos is None else torch.cat((c.pos, position_ids), dim=1)
         return x
-
-    def forward(self, *args, **kwargs):
-        res = super().forward(*args, **kwargs)
-        if "cache" in res:
-            res["cache"] = self._cache_out
-        return res
 
 
 def _block_list(block_keys, n_layers, B, n_kv_heads, t_k):
@@ -536,11 +528,6 @@ class Gemma3GQA(nn.Module):
         else:
             k_full, v_full = k, v
         allowed = allowed_full
-        if self.sliding_window is not None and pos is not None:
-            # allowed already causal; add sliding constraint using absolute positions
-            t_past = k_full.shape[2] - T
-            pos_all = torch.cat([cache.pos[: t_past].expand(B, -1), pos], dim=1) if cache is not None and hasattr(cache, "pos") and cache.pos is not None else None
-            # caller passes a precomputed sliding mask if needed; see _run_blocks
         kr = k_full.repeat_interleave(self.group_size, dim=1)
         vr = v_full.repeat_interleave(self.group_size, dim=1)
         scores = (q @ kr.transpose(-1, -2)) * self.scaling
@@ -610,7 +597,6 @@ class Gemma3Model(ScratchLM):
         self.final_norm = RMSNorm(cfg["emb_dim"], eps=1e-6, mode="gemma")
         self.out_head = nn.Linear(cfg["emb_dim"], cfg["vocab_size"], bias=False, dtype=dt)
         self.out_head.weight = self.tok_emb.weight
-        self.head = lambda h: self.out_head(h)
         self.register_buffer("emb_scale", torch.tensor(cfg["emb_dim"] ** 0.5, dtype=dt), persistent=False)
         self.inv_freq_local = rope_inv_freq(self.head_dim, cfg.get("rope_local_base", 10_000.0))
         self.inv_freq_global = rope_inv_freq(self.head_dim, cfg.get("rope_base", 1_000_000.0))
@@ -651,14 +637,7 @@ class Gemma3Model(ScratchLM):
         if c is not None:
             c.length = t_k
             c.pos = pos_all
-        self._cache_out = c
         return x
-
-    def forward(self, *args, **kwargs):
-        res = super().forward(*args, **kwargs)
-        if "cache" in res:
-            res["cache"] = self._cache_out
-        return res
 
 
 # ----------------------------------------------------------------------------- weight loading
@@ -741,6 +720,8 @@ def load_qwen3(model_dir: str | Path, dtype=torch.bfloat16) -> Tuple[Qwen3Model,
         _assign(b.ff.fc2.weight, sd[f"{p}.mlp.up_proj.weight"], "up")
         _assign(b.ff.fc3.weight, sd[f"{p}.mlp.down_proj.weight"], "down")
     _assign(model.final_norm.weight, sd["model.norm.weight"], "final_norm")
+    if not model.tied_lm_head and "lm_head.weight" not in sd:
+        raise ValueError("missing untied Qwen output weights")
     if "lm_head.weight" in sd:
         _assign(model.out_head.weight, sd["lm_head.weight"], "lm_head")
     return model.to(dtype), cfg
@@ -852,19 +833,41 @@ MODELS = {
 
 
 def resolve_model_dir(repo_id: str) -> Path:
-    """Return local snapshot dir for a HF repo id (offline cache first)."""
-    import os
-    from huggingface_hub import snapshot_download
+    """Resolve only local, complete snapshots. Do not fetch weights in an API request."""
+    from huggingface_hub import try_to_load_from_cache
+    from ..config import get_settings
 
-    token = os.environ.get("HF_TOKEN") or None
-    try:
-        p = snapshot_download(repo_id, token=token, local_files_only=True)
-    except Exception:
-        p = snapshot_download(repo_id, token=token, local_files_only=False)
-    return Path(p)
+    hub = get_settings().hf_home / "hub"
+    folder = hub / "gemma-4-E4B-it"
+    if repo_id != "google/gemma-4-E4B-it" or not (folder / "config.json").is_file():
+        config = try_to_load_from_cache(repo_id, "config.json", cache_dir=hub)
+        if not isinstance(config, str):
+            raise FileNotFoundError(f"missing local config: {repo_id}")
+        folder = Path(config).parent
+    required = {"config.json"}
+    index = folder / "model.safetensors.index.json"
+    if index.is_file():
+        shards = set(json.loads(index.read_text())["weight_map"].values())
+        if not shards:
+            raise ValueError("empty checkpoint index")
+        required.update(shards)
+    else:
+        required.add("model.safetensors")
+    if not all((folder / f).is_file() for f in required) or not any(
+        (folder / f).is_file() for f in ("tokenizer.json", "tokenizer.model")
+    ):
+        raise FileNotFoundError(f"incomplete local checkpoint: {repo_id}")
+    return folder
 
 
 def model_kind(repo_id: str) -> str:
+    from .extra_models import EXTRA_MODELS
+    from .hybrid_models import HYBRID_SPECS
+
+    if repo_id in EXTRA_MODELS:
+        return "extra"
+    if repo_id in HYBRID_SPECS:
+        return "hybrid"
     name = repo_id.lower()
     if "qwen3" in name and "qwen3.5" not in name:
         return "qwen3"
@@ -880,7 +883,11 @@ def load_model(repo_id: str, dtype=None):
     model_dir = resolve_model_dir(repo_id)
     if dtype is None:
         dtype = torch.float32 if kind == "gpt2" else torch.bfloat16
-    model, cfg = MODELS[kind](model_dir, dtype=dtype)
+    from .extra_models import load_extra
+    from .hybrid_models import load_hybrid
+
+    loaders = {**MODELS, "extra": load_extra, "hybrid": load_hybrid}
+    model, cfg = loaders[kind](model_dir, dtype=dtype)
     model.eval()
     model.repo_id = repo_id
     model.model_dir = model_dir

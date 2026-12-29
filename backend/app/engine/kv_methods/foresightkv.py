@@ -1,4 +1,4 @@
-"""ForesightKV -- Golden Eviction (OFFICIAL label-generation algorithm).
+"""ForesightKV -- static Golden Eviction label proxy.
 
 Paper: Dong et al., "ForesightKV: Optimizing KV Cache Eviction for Reasoning
 Models by Learning Long-Term Contribution", ICML 2026, arXiv 2602.03203.
@@ -11,7 +11,7 @@ inside the reasoning checkpoints -- unusable offline.  The paper's
 label-free supervisor, **Golden Eviction**, IS released as source:
 ``supervised_training/train.py`` :: pad_query_blocks (L97),
 reduce_attention_scores (L144), collect_eviction_schedule (L110).
-This file implements exactly that algorithm:
+The following describes the reference, not the static adaptation below:
 
 OFFICIAL (verified line-by-line):
   * Rows of the softmaxed attention matrix are ZERO-PADDED (query dim) to a
@@ -22,8 +22,8 @@ OFFICIAL (verified line-by-line):
     W-aligned query offsets.
   * Block score a~_j = MEAN over the W queries of the block AND mean over
     the query heads of each KV group (Eq. 3/4, 'average pooling' confirmed
-    by torch.mean(torch.mean(...)) in code; GQA-collapse makes the group
-    pooling identity in this per-head harness).
+    by torch.mean(torch.mean(...)) in code; this harness uses query heads
+    independently, without a GQA group map).
   * Eviction rounds (collect_eviction_schedule): candidates are the cache
     slots except the trailing freshly-generated window (official caches
     ``budget + W`` slots and slices ``[:, :budget]``); from them the W
@@ -60,21 +60,21 @@ from .base import EvictionMethod, LayerContext, SelectionResult, register
 
 def _block_scores(attn: np.ndarray, window: int) -> np.ndarray:
     """Official pad_query_blocks + block mean. Returns (h, nb, S)."""
-    h, s_q, s_k = attn.shape
-    nb = (s_q + window - 1) // window
-    ap = np.zeros((h, nb * window, s_k), dtype=np.float64)
-    ap[:, :s_q, :] = attn
-    return ap.reshape(h, nb, window, s_k).mean(axis=2)
+    # Dividing the ragged last sum by W implicitly zero-pads the query rows.
+    starts = np.arange(0, attn.shape[1], window)
+    return np.add.reduceat(attn, starts, axis=1, dtype=np.float64) / window
 
 
 def _run_rounds(bs_h: np.ndarray, budget: int, window: int
                 ) -> tuple[np.ndarray, np.ndarray]:
-    """Official collect_eviction_schedule for one head's (nb, S) matrix.
+    """Static eviction rounds for one head's (nb, S) matrix.
 
     Returns (survivor key indices ascending, last-round alpha over the
     last round's candidates [-inf elsewhere]).
     """
     nb = bs_h.shape[0]
+    # Each round reads one suffix maximum. Do not rescan all future blocks.
+    future = np.maximum.accumulate(bs_h[::-1], axis=0)[::-1]
     idx = np.arange(bs_h.shape[1])
     step = 0
     alpha = np.full(bs_h.shape[1], -np.inf)
@@ -85,8 +85,8 @@ def _run_rounds(bs_h: np.ndarray, budget: int, window: int
         if k <= 0:
             break
         j = min(step, nb - 1)
-        data2 = bs_h[j:, idx[:cand_end]].max(axis=0)   # future max, Eq. 5
-        evict_local = np.argpartition(data2, k - 1)[:k]
+        data2 = future[j, idx[:cand_end]]
+        evict_local = np.argsort(data2, kind="stable")[:k]
         alpha = np.full(bs_h.shape[1], -np.inf)
         alpha[idx[:cand_end]] = data2
         idx = np.delete(idx, evict_local)
@@ -98,7 +98,7 @@ def _run_rounds(bs_h: np.ndarray, budget: int, window: int
 class ForesightKV(EvictionMethod):
     method_name = "foresightkv"
     description = (
-        "ForesightKV Golden Eviction (official supervised_training/train.py): "
+        "ForesightKV Golden Eviction proxy (not a learned scorer): "
         "block-mean future attention, max over future blocks from a grid "
         "starting at 1+budget//W, iterative worst-batch eviction with the "
         "fresh window pinned; no sink."
@@ -110,18 +110,18 @@ class ForesightKV(EvictionMethod):
         W = max(1, int(ctx.observation_window))
         budget = int(min(max(ctx.budget, 0), s))
 
-        bs = _block_scores(np.asarray(ctx.attn, dtype=np.float64), W)
+        bs = _block_scores(ctx.attn, W)
         start_block = 1 + budget // W                  # official grid trim
         bs = bs[:, start_block:, :]                    # (h, nb', S)
 
         per_head = np.zeros((h, s), dtype=bool)
-        if bs.shape[1] == 0:                           # no future blocks
+        if bs.shape[1] == 0 or budget <= W:
             per_head[:, max(s - budget, 0):] = True
             return SelectionResult(
                 keep_mask=per_head.any(axis=0),
                 per_head_keep_mask=per_head,
                 scores=np.arange(s, dtype=np.float64) - s,
-                info={"variant": "official-golden-eviction", "blocks": 0},
+                info={"variant": "recent-only", "blocks": int(bs.shape[1])},
             )
 
         all_max = bs.max(axis=1)                       # (h, S) step-0 alpha
@@ -133,21 +133,14 @@ class ForesightKV(EvictionMethod):
 
         token_scores = score_h.mean(axis=0)            # (S,)
 
-        keep = per_head.any(axis=0)
-        over = int(keep.sum()) - budget
-        if over > 0:
-            rank = token_scores.copy()
-            rank[max(s - W, 0):] = np.inf              # fresh window pinned
-            cand = np.flatnonzero(keep)
-            weak = cand[np.argpartition(rank[cand], over - 1)[:over]]
-            keep[weak] = False
+        keep = self._project_heads(ctx, per_head, token_scores, ctx.protected(W, sink=0))
 
         return SelectionResult(
             keep_mask=keep,
             per_head_keep_mask=per_head,
             scores=token_scores,
             info={
-                "variant": "official-golden-eviction",
+                "variant": "static-golden-eviction",
                 "window": W,
                 "start_block": int(start_block),
                 "blocks_after_start": int(bs.shape[1]),

@@ -23,6 +23,27 @@ from typing import Callable, List, Optional, Sequence  # noqa: F401
 import numpy as np
 import torch
 
+from .kv_cache import KVCache
+
+
+@torch.no_grad()
+def cached_rows(model: torch.nn.Module, sequence: torch.Tensor, positions: torch.Tensor | None,
+                steps: int) -> torch.Tensor:
+    """Score Y from a fresh prefill and cached teacher forcing, never an edited full cache."""
+    length = sequence.size(1)
+    prefix = length - steps + 1
+    if steps < 1 or prefix < 1:
+        raise ValueError("a nonempty prompt and at least one target are required")
+    cache = KVCache(model.n_layers, window_size=length)
+    first = model(sequence[:, :prefix], cache=cache, keep_last=1,
+                  position_ids=None if positions is None else positions[:, :prefix])["logits"]
+    if steps == 1:
+        return first
+    # A causal chunk gives all remaining teacher-forced rows in a single pass.
+    tail = model(sequence[:, prefix:], cache=cache,
+                 position_ids=None if positions is None else positions[:, prefix:])["logits"]
+    return torch.cat((first, tail), dim=1)
+
 
 # ----------------------------------------------------------------------------- generation
 @torch.no_grad()
@@ -84,8 +105,7 @@ def reference_rows(model, ids: torch.Tensor, y: torch.Tensor, m_eff: Optional[in
     N = ids.shape[1]
     m = y.shape[1]
     seq = torch.cat([ids, y[:, : m - 1]], dim=1) if m > 1 else ids
-    out = model(seq, keep_last=m)
-    logits = out["logits"][:, -m:]  # rows predicting y_0 .. y_{m-1}
+    logits = cached_rows(model, seq, None, m)
     logp = _log_softmax_fp32(logits[0])  # [m, V]
     return logp.exp(), logp
 
@@ -120,8 +140,7 @@ def _diffs_remove(model, ids, y, p_ref, m_eff, compact: bool, metric: str, batch
     for b0 in range(0, N, batch_units):
         units = list(range(b0, min(N, b0 + batch_units)))
         seqs, poss = _build_removed_batch(ids, y, units, compact)
-        out = model(seqs, position_ids=poss, keep_last=m)
-        logp = _log_softmax_fp32(out["logits"])  # [B, m, V]
+        logp = _log_softmax_fp32(cached_rows(model, seqs, poss, m))
         d = divergence_rows(p_ref, logp, metric).cpu().numpy()
         diffs[b0:b0 + len(units)] = d
         if progress is not None:
@@ -163,12 +182,19 @@ def oracle_importance(
 ) -> OracleResult:
     if mode not in VALID_MODES:
         raise ValueError(f"mode must be in {VALID_MODES}, got {mode!r}")
-    p_ref, _ = reference_rows(model, ids, y, m_eff)
+    if not 1 <= m_eff <= y.shape[1] or ids.shape[1] < 2 or batch_units <= 0:
+        raise ValueError("invalid horizon, prompt length or batch size")
+    valid = y[:, :m_eff]
+    p_ref, _ = reference_rows(model, ids, valid, m_eff)
     N = ids.shape[1]
     m = y.shape[1]
     compact = mode == "remove_compact"
-    diffs = _diffs_remove(model, ids, y, p_ref, m_eff, compact=compact, metric=metric,
+    diffs = _diffs_remove(model, ids, valid, p_ref, m_eff, compact=compact, metric=metric,
                          batch_units=batch_units, progress=progress)
+    if not np.isfinite(diffs).all():
+        raise FloatingPointError("non-finite oracle divergence")
+    if m_eff < m:
+        diffs = np.pad(diffs, ((0, 0), (0, m - m_eff)))
     imp = diffs.astype(np.float64).sum(axis=1)
     return OracleResult(imp=imp, diffs=diffs, y=y, m_eff=int(m_eff), p_ref=p_ref if return_p_ref else None, mode=mode)
 

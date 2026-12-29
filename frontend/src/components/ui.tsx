@@ -1,3 +1,4 @@
+import { useId } from 'react';
 import type { ButtonHTMLAttributes, CSSProperties, InputHTMLAttributes, ReactNode, SelectHTMLAttributes } from 'react';
 import { AlertTriangle, CheckCircle2, Info, Loader2, X } from 'lucide-react';
 
@@ -29,7 +30,7 @@ export function Card({
             {title && <h2 className="text-sm sm:text-base font-bold text-slate-100">{title}</h2>}
             {subtitle && <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">{subtitle}</p>}
           </div>
-          {actions && <div className="flex items-center gap-2 shrink-0">{actions}</div>}
+          {actions && <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">{actions}</div>}
         </header>
       )}
       <div className="p-4 sm:p-5">{children}</div>
@@ -51,7 +52,7 @@ const TONE_CLASS: Record<Tone, string> = {
 
 export function Badge({ children, tone = 'slate', className }: { children: ReactNode; tone?: Tone; className?: string }) {
   return (
-    <span className={cx('inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold leading-none whitespace-nowrap', TONE_CLASS[tone], className)}>
+    <span className={cx('inline-flex items-center gap-1 rounded-md border px-1.5 py-0.5 text-[10px] font-semibold leading-snug max-w-full', TONE_CLASS[tone], className)}>
       {children}
     </span>
   );
@@ -92,6 +93,7 @@ export function Button({
   return (
     <button
       {...rest}
+      aria-busy={loading || undefined}
       disabled={disabled || loading}
       className={cx(
         'inline-flex items-center justify-center font-semibold transition-all cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-400/70',
@@ -107,10 +109,10 @@ export function Button({
 }
 
 /* ------------------------------------------------------------------ form controls */
-export function FieldLabel({ children, hint }: { children: ReactNode; hint?: ReactNode }) {
+export function FieldLabel({ children, hint, htmlFor }: { children: ReactNode; hint?: ReactNode; htmlFor: string }) {
   return (
     <div className="mb-1.5">
-      <label className="text-xs font-semibold text-slate-200 block">{children}</label>
+      <label htmlFor={htmlFor} className="text-xs font-semibold text-slate-200 block">{children}</label>
       {hint && <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">{hint}</p>}
     </div>
   );
@@ -122,10 +124,12 @@ export function SelectField({
   className,
   ...rest
 }: SelectHTMLAttributes<HTMLSelectElement> & { label?: ReactNode; hint?: ReactNode }) {
+  const id = useId();
   return (
     <div className={className}>
-      {label && <FieldLabel hint={hint}>{label}</FieldLabel>}
+      {label && <FieldLabel htmlFor={rest.id ?? id} hint={hint}>{label}</FieldLabel>}
       <select
+        id={id}
         {...rest}
         className="w-full rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
       />
@@ -139,10 +143,12 @@ export function TextInput({
   className,
   ...rest
 }: InputHTMLAttributes<HTMLInputElement> & { label?: ReactNode; hint?: ReactNode }) {
+  const id = useId();
   return (
     <div className={className}>
-      {label && <FieldLabel hint={hint}>{label}</FieldLabel>}
+      {label && <FieldLabel htmlFor={rest.id ?? id} hint={hint}>{label}</FieldLabel>}
       <input
+        id={id}
         {...rest}
         className="w-full rounded-xl border border-slate-700 bg-slate-950/80 px-3 py-2 text-xs text-slate-100 focus:outline-none focus:border-indigo-500"
       />
@@ -169,16 +175,20 @@ export function RangeField({
   onChange: (v: number) => void;
   display?: ReactNode;
 }) {
+  const id = useId();
   return (
     <div>
       <div className="flex items-center justify-between gap-2 mb-1">
-        <label className="text-xs font-semibold text-slate-200">{label}</label>
+        <label htmlFor={id} className="text-xs font-semibold text-slate-200">{label}</label>
         <span className="ltr-nums text-[11px] px-2 py-0.5 rounded-md bg-slate-800 text-indigo-300 border border-slate-700 font-bold">
           {display ?? value}
         </span>
       </div>
       <input
         type="range"
+        id={id}
+        aria-valuetext={typeof display === 'string' ? display : undefined}
+        aria-describedby={hint ? `${id}-hint` : undefined}
         min={min}
         max={max}
         step={step}
@@ -186,7 +196,7 @@ export function RangeField({
         onChange={(e) => onChange(Number(e.target.value))}
         className="w-full accent-indigo-500 cursor-pointer"
       />
-      {hint && <p className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">{hint}</p>}
+      {hint && <p id={`${id}-hint`} className="text-[11px] text-slate-500 mt-0.5 leading-relaxed">{hint}</p>}
     </div>
   );
 }
@@ -221,7 +231,7 @@ export function Toggle({
 /* ------------------------------------------------------------------ feedback */
 export function Spinner({ label }: { label?: string }) {
   return (
-    <div className="flex items-center gap-2 text-xs text-slate-400">
+    <div role="status" className="flex items-center gap-2 text-xs text-slate-400">
       <Loader2 className="w-4 h-4 animate-spin text-indigo-400" />
       {label}
     </div>
@@ -230,9 +240,9 @@ export function Spinner({ label }: { label?: string }) {
 
 export function ErrorBanner({ message, onRetry, retryLabel }: { message: string; onRetry?: () => void; retryLabel?: string }) {
   return (
-    <div className="flex items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-950/30 px-3.5 py-3 text-xs text-rose-200">
+    <div role="alert" className="flex flex-wrap items-start gap-2.5 rounded-xl border border-rose-500/30 bg-rose-950/30 px-3.5 py-3 text-xs text-rose-200">
       <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5 text-rose-400" />
-      <div className="flex-1 leading-relaxed break-words">{message}</div>
+      <div dir="auto" className="flex-1 min-w-0 leading-relaxed whitespace-pre-wrap break-words">{message}</div>
       {onRetry && (
         <button onClick={onRetry} className="shrink-0 underline hover:text-white cursor-pointer">
           {retryLabel}
@@ -303,7 +313,7 @@ export function ProgressBar({ value, label, indeterminate }: { value: number; la
           <span className="ltr-nums text-indigo-300 font-bold">{indeterminate ? '…' : `${pct}%`}</span>
         </div>
       )}
-      <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
+      <div role="progressbar" aria-label={typeof label === 'string' ? label : undefined} aria-valuenow={indeterminate ? undefined : pct} className="h-2 rounded-full bg-slate-800 overflow-hidden">
         <div
           className={cx('h-full rounded-full bg-gradient-to-l from-indigo-500 to-violet-500 transition-[width] duration-300', indeterminate && 'animate-pulse w-1/3')}
           style={indeterminate ? undefined : { width: `${pct}%` }}

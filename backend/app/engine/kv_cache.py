@@ -40,6 +40,8 @@ class KVCache:
 
     # ------------------------------------------------------------------ reset
     def reset(self):
+        self.hybrid_state: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._capacity = 0
         self.cache_k: list[torch.Tensor | None] = [None] * self.n_layers
         self.cache_v: list[torch.Tensor | None] = [None] * self.n_layers
         self.ptr_cur = 0
@@ -96,6 +98,12 @@ class KVCache:
 
     def _ensure(self, layer_idx: int, k_new: torch.Tensor):
         B, H, T, D = k_new.shape
+        if self.window_size is not None and T > self.window_size:
+            raise ValueError("a single write cannot exceed the cache window")
+        old = self.cache_k[layer_idx]
+        if old is not None and (old.shape[:2] != (B, H) or old.size(3) != D
+                                or old.dtype != k_new.dtype or old.device != k_new.device):
+            raise ValueError("cache geometry changed; reset the cache before reuse")
         required = self.ptr_cur + T
         if self.window_size is not None and required > self.window_size:
             self._shift_overflow(required - self.window_size)
@@ -106,10 +114,7 @@ class KVCache:
             if self.window_size is not None:
                 cap = max(cap, self.window_size)
         if self.cache_k[layer_idx] is None or self.cache_k[layer_idx].shape[2] < required:
-            self._grow(max(required, cap), k_new)
-        # make sure all layers have a buffer with the right shape (first append)
-        if self.cache_k[layer_idx].size(0) != B or self.cache_k[layer_idx].dtype != k_new.dtype:
-            self._grow(max(required, cap), k_new)
+            self._grow(self.window_size or _next_capacity(required), k_new)
 
     # ------------------------------------------------------------------ write
     def append(self, layer_idx: int, keys_new: torch.Tensor, values_new: torch.Tensor):
@@ -139,11 +144,26 @@ class KVCache:
 
         ``keep`` is applied on the shared axis ``[0..ptr_cur)``.  Used by KV
         policies that actually evict cache slots; the column positions stay
-        controlled by the model's ``position_ids`` (no re-indexing).
+        controlled by the model's ``position_ids`` (no re-indexing).  As in the
+        ``myTest`` KV-cache utility, duplicate and out-of-range integer indices
+        are removed and the surviving indices are applied in ascending causal
+        order; a bool mask must match the current cache length exactly.
         """
+        if not isinstance(keep, torch.Tensor):
+            keep = torch.as_tensor(keep)
+        if keep.dim() != 1:
+            raise ValueError("keep must be one-dimensional")
         if keep.dtype == torch.bool:
+            if keep.numel() != self.ptr_cur:
+                raise ValueError("bool keep mask must match the cache length")
             keep = keep.nonzero(as_tuple=False).flatten()
-        keep = keep.to(torch.long)
+        elif keep.dtype.is_floating_point or keep.dtype.is_complex:
+            raise ValueError("keep indices must be integers or a bool mask")
+        else:
+            keep = keep.to(torch.long)
+            if keep.numel():
+                keep = keep[(keep >= 0) & (keep < self.ptr_cur)]
+        keep = torch.unique(keep, sorted=True)
         for l in range(self.n_layers):
             if self.cache_k[l] is None:
                 continue

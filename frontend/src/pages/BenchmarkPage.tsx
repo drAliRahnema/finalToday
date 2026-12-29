@@ -4,7 +4,6 @@ import {
   ArrowUp,
   ArrowUpDown,
   BarChart3,
-  Download,
   Info,
   Layers,
   Search,
@@ -27,9 +26,9 @@ import {
 import { ConfigPanel, buildRunRequest, configFromJob, defaultRunConfig } from '../components/ConfigPanel';
 import type { RunConfigState } from '../components/ConfigPanel';
 import { TokenView } from '../components/TokenView';
+import { ResultDownloads } from '../components/ResultDownloads';
 import {
   Badge,
-  Button,
   Card,
   EmptyState,
   ErrorBanner,
@@ -42,9 +41,8 @@ import {
 } from '../components/ui';
 import { useApp } from '../context/AppContext';
 import { useRunJob } from '../hooks/useRunJob';
-import { api } from '../lib/api';
-import { categoryLabel, downloadText, stageLabel } from '../lib/format';
-import type { DatasetList, JobDetail, MethodInfo, MethodRow, TokenRow } from '../types';
+import { categoryLabel, stageLabel } from '../lib/format';
+import type { JobDetail, MethodRow, TokenRow } from '../types';
 
 type SortKey = 'name' | 'group' | 'spearman' | 'kendall' | 'recall_at_k' | 'jaccard' | 'delta_nll' | 'kl_remove' | 'kept_count';
 type SortDir = 'asc' | 'desc';
@@ -64,13 +62,10 @@ function sortValue(m: MethodRow, key: SortKey): string | number | null {
   }
 }
 
-export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null }) {
+export function BenchmarkPage({ active, initialRun }: { active: boolean; initialRun?: JobDetail | null }) {
   const { t, lang, a11y, palette, activeModelId, pushToast } = useApp();
   const isFa = lang === 'fa';
-  const [datasets, setDatasets] = useState<DatasetList | null>(null);
-  const [datasetsLoading, setDatasetsLoading] = useState(true);
-  const [datasetsError, setDatasetsError] = useState<string | null>(null);
-  const [catalog, setCatalog] = useState<MethodInfo[]>([]);
+  const [tokenIndex, setTokenIndex] = useState<number | null>(null);
   const [config, setConfig] = useState<RunConfigState>(() =>
     initialRun ? { ...configFromJob(initialRun), task: 'methods' } : defaultRunConfig('methods'),
   );
@@ -84,21 +79,19 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
   const prevStatus = useRef<string | null>(null);
 
   useEffect(() => {
-    let live = true;
-    api.datasets().then((d) => live && setDatasets(d)).catch((e) => live && setDatasetsError(e instanceof Error ? e.message : 'dataset error')).finally(() => live && setDatasetsLoading(false));
-    api.methods().then((m) => live && setCatalog(m)).catch(() => undefined);
-    return () => {
-      live = false;
-    };
-  }, []);
-
-  useEffect(() => {
     if (initialRun) {
       setConfig({ ...configFromJob(initialRun), task: 'methods' });
+      prevStatus.current = initialRun.status;
       loadExisting(initialRun);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [initialRun?.id]);
+  }, [initialRun, loadExisting]);
+
+  useEffect(() => {
+    setFamily('all');
+    setSearch('');
+    setOverlayFilter('all');
+    setTokenIndex(null);
+  }, [job?.id]);
 
   useEffect(() => {
     if (!job) {
@@ -127,7 +120,7 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
   }, [job?.id, methods.length]);
 
   const selectedMethod = methods.find((m) => m.name === selectedName) ?? null;
-  const selectedInfo = catalog.find((m) => m.name === selectedName) ?? null;
+  const inspected = tokenIndex === null ? null : result?.tokens[tokenIndex];
 
   const families = useMemo(() => {
     const map = new Map<string, { id: string; label: string; color: string }>();
@@ -202,19 +195,6 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
     void start(buildRunRequest(next, activeModelId));
   };
 
-  const exportCsv = () => {
-    if (!methods.length) return;
-    const cols = ['name', 'group', 'spearman', 'kendall', 'recall_at_k', 'jaccard', 'delta_nll', 'kl_remove', 'kept_count', 'budget', 'has_scores'];
-    const lines = [cols.join(',')];
-    for (const m of rows) {
-      lines.push(cols.map((c) => {
-        const v = c === 'group' ? m.group : (m as unknown as Record<string, unknown>)[c];
-        return typeof v === 'string' ? `"${v}"` : String(v);
-      }).join(','));
-    }
-    downloadText(`futurekl_methods_${job?.id || 'run'}.csv`, lines.join('\n'), 'text/csv');
-  };
-
   const bestRho = useMemo(() => {
     const candidates = methods.filter((m) => m.spearman !== null).sort((a, b) => (b.spearman ?? -9) - (a.spearman ?? -9));
     return candidates[0] ?? null;
@@ -232,7 +212,7 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
   ];
 
   const SortHead = ({ label, k, className }: { label: string; k: SortKey; className?: string }) => (
-    <th className={cx('py-2 px-2 text-start font-semibold text-slate-400 whitespace-nowrap', className)}>
+    <th aria-sort={sortKey === k ? (sortDir === 'asc' ? 'ascending' : 'descending') : undefined} className={cx('py-2 px-2 text-start font-semibold text-slate-400 whitespace-nowrap', className)}>
       <button type="button" onClick={() => toggleSort(k)} className="inline-flex items-center gap-1 hover:text-slate-100 cursor-pointer">
         {label}
         {sortKey === k ? (
@@ -246,13 +226,10 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
 
   return (
     <div className="grid grid-cols-1 xl:grid-cols-[350px_minmax(0,1fr)] gap-5 items-start">
-      <div className="xl:sticky xl:top-[132px]">
-        <ConfigPanel
+      <div className="min-w-0 xl:sticky xl:top-[132px] xl:max-h-[calc(100dvh-148px)] xl:overflow-y-auto">
+        {active && <ConfigPanel
           config={config}
           setConfig={setConfig}
-          datasets={datasets}
-          datasetsLoading={datasetsLoading}
-          datasetsError={datasetsError}
           running={running}
           job={job}
           error={error}
@@ -260,7 +237,7 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
           onCancel={() => void cancel()}
           lockTask
           onReset={() => setConfig(defaultRunConfig('methods'))}
-        />
+        />}
       </div>
 
       <div className="space-y-5 min-w-0">
@@ -304,10 +281,10 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
           </InfoNote>
         )}
 
-        {result && methods.length > 0 && (
+        {result && (
           <>
             <div className="flex flex-wrap items-center gap-2">
-              <Badge tone="violet">{result.protocol.label}</Badge>
+              <Badge tone="violet">{result.protocol.intervention} · schema {result.schema}</Badge>
               <Badge tone="blue">{result.model.name} · {result.model.params}</Badge>
               {result.prompt.source.kind === 'dataset' ? (
                 <Badge tone="amber">#{result.prompt.source.dataset_idx} · {categoryLabel(t, result.prompt.source.category || '')}</Badge>
@@ -315,13 +292,14 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
                 <Badge tone="slate">{t('source_custom')}</Badge>
               )}
               {job && <span className="text-[10px] text-slate-500 font-mono ltr-nums">{t('job_id')}: {job.id}</span>}
-              <div className="ms-auto flex items-center gap-2">
-                <Button size="sm" variant="outline" icon={<Download className="w-3.5 h-3.5" />} onClick={exportCsv}>
-                  CSV
-                </Button>
-              </div>
+              {job && <ResultDownloads id={job.id} result={result} />}
             </div>
+            {result.schema < 2 && <InfoNote tone="warn">{t('legacy_result')}</InfoNote>}
+          </>
+        )}
 
+        {result && methods.length > 0 && (
+          <>
             <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
               <StatCard label={t('methods_count')} value={methods.length} icon={<Layers className="w-3.5 h-3.5" />} accent={palette.accent} hint={`budget=${result.protocol.budget} · sink=${result.protocol.sink}`} />
               <StatCard
@@ -350,13 +328,13 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
 
             <InfoNote>
               <strong>{t('protocol_note_title')}: </strong>
-              {t('protocol_note')} {isFa ? ' سهمیهٔ نگه‌داشت روش‌ها:' : ' Policy keep budget:'} {fmtPct(result.protocol.frac, 0)} ({result.protocol.budget}) · {isFa ? 'نگه‌داشتهٔ داور:' : 'oracle kept:'} {result.protocol.oracle_kept_count}
+              {result.schema >= 2 && t('protocol_note')} {isFa ? ' سهمیهٔ نگه‌داشت روش‌ها:' : ' Policy keep budget:'} {fmtPct(result.protocol.frac, 0)} ({result.protocol.budget}) · {isFa ? 'نگه‌داشتهٔ داور:' : 'oracle kept:'} {result.protocol.oracle_kept_count}
             </InfoNote>
 
             <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)] gap-4">
               <Card title={t('scatter_title')} subtitle={t('scatter_note')}>
-                <div className="h-[300px]">
-                  <ResponsiveContainer width="100%" height="100%">
+                <div className="h-[300px]" dir="ltr">
+                  {active && <ResponsiveContainer width="100%" height="100%">
                     <ScatterChart margin={{ top: 10, right: 12, bottom: 4, left: -14 }}>
                       <CartesianGrid strokeDasharray="3 3" stroke="#1e293b" />
                       <XAxis
@@ -392,7 +370,7 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
                         ))}
                       </Scatter>
                     </ScatterChart>
-                  </ResponsiveContainer>
+                  </ResponsiveContainer>}
                 </div>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5 mt-1 text-[10px] text-slate-500">
                   {families.map((f) => (
@@ -444,23 +422,12 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
                         <div className="ltr-nums text-slate-200 font-bold">{selectedMethod.kept_count} / {selectedMethod.budget}</div>
                       </div>
                     </div>
-                    {selectedInfo && (
-                      <div className="space-y-1.5 text-[11px] leading-relaxed">
-                        <div>
-                          <span className="text-slate-500">{t('method_description')}: </span>
-                          <span className="text-slate-300">{selectedInfo.description}</span>
-                        </div>
-                        {selectedInfo.source && (
-                          <div>
-                            <span className="text-slate-500">{t('method_source')}: </span>
-                            <span className="text-slate-300 font-mono text-[10px]">{selectedInfo.source}</span>
-                          </div>
-                        )}
+                    <details className="text-xs text-slate-300 border-t border-slate-800 pt-2">
+                      <summary className="cursor-pointer">{isFa ? 'تعداد توکن‌های حفظ‌شده در هر لایه' : 'Tokens kept per layer'}</summary>
+                      <div dir="ltr" className="flex flex-wrap gap-2 mt-2">
+                        {selectedMethod.per_layer_kept.map((count, i) => <Badge key={i}>L{i}: {count}</Badge>)}
                       </div>
-                    )}
-                    <div className="text-[10px] text-slate-500 border-t border-slate-800 pt-2">
-                      {selectedMethod.note} · per-layer kept: {selectedMethod.per_layer_kept.slice(0, 8).join(', ')}{selectedMethod.per_layer_kept.length > 8 ? '…' : ''}
-                    </div>
+                    </details>
                   </div>
                 ) : (
                   <p className="text-xs text-slate-500">{t('select_method_hint')}</p>
@@ -476,6 +443,7 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
                   <div className="relative">
                     <Search className="w-3.5 h-3.5 text-slate-500 absolute top-1/2 -translate-y-1/2 start-2" />
                     <input
+                      aria-label={t('search_method')}
                       value={search}
                       onChange={(e) => setSearch(e.target.value)}
                       placeholder={t('search_method')}
@@ -525,10 +493,10 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
                         >
                           <td className="py-2 px-2">
                             <div className="flex items-center gap-1.5">
-                              <span className="font-mono text-slate-100 font-semibold ltr-nums">{m.name}</span>
+                              <button aria-pressed={selected} onClick={() => setSelectedName(m.name)} className="font-mono text-slate-100 font-semibold ltr-nums">{m.name}</button>
                               {!m.has_scores && <span title={t('no_score_badge')}><Info className="w-3 h-3 text-amber-400" /></span>}
                             </div>
-                            <div className="text-[10px] text-slate-500 truncate max-w-[220px]">{m.label_fa}</div>
+                            {isFa && <div className="text-[10px] text-slate-500 truncate max-w-[220px]">{m.label_fa}</div>}
                           </td>
                           <td className="py-2 px-2 whitespace-nowrap">
                             <span className="inline-flex items-center gap-1 text-[10px] text-slate-300">
@@ -558,7 +526,7 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
               </div>
               {result.methods_meta && (
                 <p className="text-[10px] text-slate-500 mt-2 leading-relaxed">
-                  {isFa ? 'تجمع نمرات:' : 'Aggregation:'} {result.methods_meta.aggregation} · {isFa ? 'آسیب:' : 'Damage:'} {result.methods_meta.damage_protocol}
+                  {isFa ? 'ترکیب امتیازها:' : 'Aggregation:'} <bdi>{result.methods_meta.aggregation}</bdi> · {isFa ? 'سنجش آسیب:' : 'Damage:'} <bdi>{result.methods_meta.damage_protocol}</bdi>
                 </p>
               )}
             </Card>
@@ -571,6 +539,7 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
                   {overlayFilters.map((f) => (
                     <button
                       key={f.id}
+                      aria-pressed={overlayFilter === f.id}
                       onClick={() => setOverlayFilter(f.id)}
                       className={cx(
                         'px-2 py-1 rounded-lg text-[10px] font-semibold border transition cursor-pointer',
@@ -593,13 +562,20 @@ export function BenchmarkPage({ initialRun }: { initialRun?: JobDetail | null })
                   palette={palette}
                   mode="method"
                   method={selectedMethod}
-                  selectedIndex={null}
+                  selectedIndex={tokenIndex}
+                  onSelect={i => setTokenIndex(tokenIndex === i ? null : i)}
                 />
               ) : (
                 <p className="text-xs text-slate-500">{t('select_method_hint')}</p>
               )}
-              {selectedMethod && overlayTokens.length === 0 && (
-                <p className="text-xs text-slate-500 mt-2">{isFa ? 'این فیلتر توکنی ندارد.' : 'This filter is empty.'}</p>
+              {selectedMethod && inspected && overlayTokens.includes(inspected) && (
+                <div role="status" className="flex flex-wrap items-center gap-3 mt-3 text-xs">
+                  <bdi>#{inspected.i + 1} · {inspected.text}</bdi>
+                  <span>{t('token_importance')}: {fmtNum(inspected.importance)}</span>
+                  <span>{selectedMethod.name}: {selectedMethod.has_scores ? fmtNum(selectedMethod.scores[inspected.i]) : '—'}</span>
+                  <Badge tone="blue">{t('task_oracle')}: {t(inspected.kept_by_oracle ? 'filter_kept' : 'filter_removed')}</Badge>
+                  <Badge tone="violet">{selectedMethod.name}: {t(selectedMethod.keep[inspected.i] ? 'filter_kept' : 'filter_removed')}</Badge>
+                </div>
               )}
             </Card>
           </>

@@ -41,18 +41,20 @@ def generate_text_simple_cached(
     eos = {int(e) for e in (eos_token_ids or [])}
     idx = idx.clone()
     ctx_len = int(context_size or getattr(model, "context_length", 4096))
-    window = max(int(ctx_len), idx.shape[1] + int(max_new_tokens) + 1)
+    window = min(ctx_len, idx.shape[1]) + max(0, int(max_new_tokens) - 1)
+    if window > ctx_len:
+        raise ValueError("prompt and continuation exceed the supported context")
     do_sample = temperature is not None and float(temperature) > 0.0
 
     with torch.no_grad():
         if use_cache:
-            cache = KVCache(model.n_layers, window_size=None)
+            cache = KVCache(model.n_layers, window_size=window)
             input_tokens = idx[:, -ctx_len:]
             chunk = max(1, min(input_tokens.shape[1], window))
             logits = None
             for i in range(0, input_tokens.shape[1], chunk):
                 part = input_tokens[:, i:i + chunk]
-                logits = model(part, cache=cache)["logits"]
+                logits = model(part, cache=cache, keep_last=1)["logits"]
             for step in range(int(max_new_tokens)):
                 last = logits[:, -1, :].float()
                 if do_sample:

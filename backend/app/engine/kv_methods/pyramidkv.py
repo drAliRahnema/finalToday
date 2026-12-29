@@ -14,19 +14,9 @@ OFFICIAL ALGORITHM (pyramidkv/pyramidkv_utils.py, PyramidKVCluster.update_kv):
       steps   = (max_num - min_num) // (num_hidden_layers - 1)
       layer_prefix_budget(l) = max_num - l * steps
 
-  i.e. BUDGET GROWS WITH DEPTH: the early layers keep the fewest prefix
-  tokens, deeper layers keep up to ~2x the average -- the opposite of the
-  naive centred interpolation, because the paper argues early layers must
-  attend locally while information concentrates in deeper layers.
-
-HARNESS ADAPTATION: ``ctx.budget - window`` plays the role of the official
-``max_capacity_prompt - window_size`` span, whose schedule mean equals the
-span up to the ``// beta`` floor, so the per-layer mean matches the harness
-budget.  The schedule arithmetic itself (floor divisions, divisor
-``num_hidden_layers - 1``, official clamp formulas) is EXACT -- verified by
-``tests/test_official_parity.py`` against the official cluster at commit
-68cd9551.  Scoring and per-head selection are shared with SnapKV via
-``observation_window_attention``.
+    The prefix quota is non-increasing with depth. Integer steps can be zero.
+    The schedule applies to per-head masks; a fixed token budget projects their
+    votes onto one layer mask, breaking ties by head-max pooled score.
 """
 
 from __future__ import annotations
@@ -34,16 +24,15 @@ from __future__ import annotations
 import numpy as np
 
 from .base import EvictionMethod, LayerContext, SelectionResult, register
-from .snapkv import _max_pool_1d, observation_window_attention
+from .snapkv import observation_window_attention
 
 @register("pyramidkv")
 class PyramidKV(EvictionMethod):
     description = (
-        "Official PyramidKV: SnapKV scoring with a per-layer budget schedule "
-        "that GROWS linearly with depth (min_num at layer 0, ~2x average at "
-        "the last layer, beta=20 official default)."
+        "PyramidKV adaptation: SnapKV scores, non-increasing per-head quotas "
+        "with depth, then head votes at a fixed token budget."
     )
-    source = "Cai et al. 2025, ICLR -- github.com/IsaacRe/PyramidKV"
+    source = "Cai et al. 2025, ICLR -- github.com/zefan-cai/pyramidkv"
 
     def __init__(self, pool_kernel: int = 5, pooling: str = "avg", beta: float = 20.0):
         # official defaults: kernel_size=5, pooling='avgpool', beta=20
@@ -54,15 +43,11 @@ class PyramidKV(EvictionMethod):
         self.beta = beta
 
     def _layer_capacity(self, ctx: LayerContext, w: int) -> int:
-        """Official PyramidKVCluster budget schedule, EXACT official arithmetic
-        (pyramidkv_utils.py @ 68cd9551, verified 25 Nov round-6 by
-        ``tests/test_official_parity.py``): floor divisions, divisor
-        ``num_hidden_layers - 1`` and the official clamp formulas verbatim.
-        Harness mapping: ``ctx.budget - w`` plays the role of the official
-        ``max_capacity_prompt - window_size`` span (the schedule's mean prefix
-        budget equals this span up to the ``// beta`` floor)."""
-        span = max(int(ctx.budget) - int(w), 0)           # = max_capacity_prompt - window
-        beta = int(self.beta)
+        """Compute the per-head prefix quota; a single layer gets the base span."""
+        span = max(ctx.capacity - w, 0)
+        if ctx.num_layers <= 1:
+            return span
+        beta = max(1, int(self.beta))
         min_num = span // beta                            # official: // beta
         max_num = span * 2 - min_num                      # official: *2 - min_num
         n_layers = max(int(ctx.num_layers), 2)
@@ -70,8 +55,8 @@ class PyramidKV(EvictionMethod):
             max_num = ctx.seq_len - w
             min_num = span * 2 - max_num
         steps = (max_num - min_num) // (n_layers - 1)     # official divisor
-        l = min(int(ctx.layer_idx), n_layers - 1)
-        return int(max_num - l * steps)
+        depth = min(max(0, int(ctx.layer_idx)), n_layers - 1)
+        return int(max_num - depth * steps)
 
     def select_keep_mask(self, ctx: LayerContext) -> SelectionResult:
         scores, w = observation_window_attention(ctx, self.pool_kernel, self.pooling)
@@ -91,17 +76,14 @@ class PyramidKV(EvictionMethod):
                 per_head[h] |= self._topk_mask(s_pref[h], remaining)
 
         head_max = scores.max(axis=0)
-        token_scores = head_max.copy()
-        token_scores[window_mask] = np.inf
-        if remaining > 0:
-            cand = np.where(window_mask, np.inf, head_max)
-            keep_mask = self._topk_mask(cand, ctx.budget)
-        else:
-            keep_mask = window_mask
+        votes = per_head.sum(axis=0)
+        order = np.lexsort((np.arange(s), -head_max, -votes, ~window_mask))
+        keep_mask = np.zeros(s, dtype=bool)
+        keep_mask[order[:ctx.capacity]] = True
         return SelectionResult(
             keep_mask=keep_mask,
             per_head_keep_mask=per_head,
-            scores=token_scores,
+            scores=head_max,
             info={"layer_prefix_budget": layer_budget - w, "beta": self.beta,
                   "pooling": self.pooling, "window": w,
                   "num_layers": max(int(ctx.num_layers), 1)},

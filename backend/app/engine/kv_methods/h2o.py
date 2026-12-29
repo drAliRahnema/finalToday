@@ -16,15 +16,15 @@ OFFICIAL ALGORITHM (LlamaAttention_heavy_hitter.forward, lines 130-165):
      recent band before the top-k: ``tmp_sum.topk(heavy_budget)`` is taken
      over the whole accumulated score.
   3. Final mask = heavy-hitter top-k  OR  recent band
-     (``tril(diagonal=recent_budget) & triu(diagonal=-recent_budget)`` -- for
-     the final query this is exactly the trailing ``recent_budget`` tokens).
+    (an inclusive diagonal band can include the current position as well).
 
 HARNESS ADAPTATION: this harness has a fixed token ``budget`` rather than
 ratio-of-sequence caches, so we set ``recent = int(recent_ratio * seq_len)``
 (official formula, clamped to the budget) and give the heavy-hitter quota the
-rest.  Selection is done per head exactly like the official code and exposed
-via ``per_head_keep_mask``; the token-level mask is the head-union trimmed to
-``budget`` by head-max received attention.
+rest.  Selection is done per head and exposed
+via ``per_head_keep_mask``. Overlap with the last R positions can leave
+vacancies; the token mask fills them by total received attention. R here is
+a count, not the R+1 positions of an inclusive diagonal band.
 """
 
 from __future__ import annotations
@@ -36,7 +36,7 @@ from .base import EvictionMethod, LayerContext, SelectionResult, register
 @register("h2o")
 class H2O(EvictionMethod):
     description = (
-        "Official H2O: per-head cumulative received-attention top-k "
+        "H2O adaptation: per-head cumulative received-attention top-k "
         "(no recent exclusion, OR-joined) plus the trailing recency band; "
         "recent = int(0.1 * seq_len) per the official recent_ratio default."
     )
@@ -49,27 +49,23 @@ class H2O(EvictionMethod):
     def select_keep_mask(self, ctx: LayerContext) -> SelectionResult:
         s = ctx.seq_len
         # official: recent_budget = int(recent_ratio * seq_len)
-        recent_budget = min(int(self.recent_ratio * s), ctx.budget, s)
-        heavy_budget = max(ctx.budget - recent_budget, 0)
+        recent_budget = min(max(0, int(self.recent_ratio * s)), ctx.capacity)
+        heavy_budget = ctx.capacity - recent_budget
 
         recent_mask = self._sink_and_recent_mask(s, sink=0, recent=recent_budget)
 
         # per-head accumulated attention received (official sum over queries)
-        received_h = ctx.attn.sum(axis=1)  # (heads, seq_len)
+        received_h = ctx.attn.sum(axis=1, dtype=np.float64)
         per_head = np.zeros((ctx.num_heads, s), dtype=bool)
         for h in range(ctx.num_heads):
             # official topk over the FULL accumulated score (recent included)
-            heavy = self._topk_mask(received_h[h].copy(), heavy_budget)
+            heavy = self._topk_mask(received_h[h], heavy_budget)
             per_head[h] = heavy | recent_mask
+        if ctx.capacity == s:
+            per_head.fill(True)
 
-        # token-level reduction: union trimmed to budget by head-max received
-        received = received_h.sum(axis=0)          # (seq_len,) aggregate score
-        union = per_head.any(axis=0)
-        if union.sum() > ctx.budget:
-            cand = np.where(recent_mask, np.inf, received)
-            keep_mask = self._topk_mask(cand, ctx.budget)
-        else:
-            keep_mask = union
+        received = received_h.sum(axis=0)
+        keep_mask = self._project_heads(ctx, per_head, received, recent_mask)
         return SelectionResult(
             keep_mask=keep_mask,
             per_head_keep_mask=per_head,

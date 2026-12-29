@@ -62,13 +62,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthInfo | null>(null);
   const [healthError, setHealthError] = useState(false);
-  const [activeModelId, setActiveModelIdState] = useState<string>(() => {
+  const [preferredId, setActiveModelIdState] = useState<string>(() => {
     try {
       return localStorage.getItem('fk_model') || 'Qwen/Qwen3-0.6B';
     } catch {
       return 'Qwen/Qwen3-0.6B';
     }
   });
+  const activeModelId = modelsError ? '' : (models.find(m => m.id === preferredId && m.cached) ?? models.find(m => m.cached))?.id ?? '';
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
   const t = useCallback((key: string) => translate(lang, key), [lang]);
@@ -105,13 +106,14 @@ export function AppProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const setActiveModelId = useCallback((id: string) => {
+    if (!models.some(m => m.id === id && m.cached)) return;
     setActiveModelIdState(id);
     try {
       localStorage.setItem('fk_model', id);
     } catch {
       /* ignore */
     }
-  }, []);
+  }, [models]);
 
   const refreshModels = useCallback(async () => {
     setModelsLoading(true);
@@ -119,11 +121,6 @@ export function AppProvider({ children }: { children: ReactNode }) {
       const list = await api.models();
       setModels(list);
       setModelsError(null);
-      setActiveModelIdState((prev) => {
-        if (list.some((m) => m.id === prev)) return prev;
-        const fallback = list.find((m) => m.cached)?.id || list[0]?.id || prev;
-        return fallback;
-      });
     } catch (err) {
       setModelsError(err instanceof Error ? err.message : 'failed to load models');
     } finally {
