@@ -239,3 +239,27 @@
   border-color: #1e293b;
   margin: 1rem 0;
 }
+
+/* studio panels ported from myTest */
+.console-panel {
+  background-color: rgba(15, 23, 42, 0.55);
+  border: 1px solid rgba(30, 41, 59, 0.8);
+  border-radius: 1rem;
+}
+.console-subpanel {
+  background-color: rgba(2, 6, 23, 0.55);
+  border: 1px solid rgba(30, 41, 59, 0.7);
+  border-radius: 0.75rem;
+}
+/* ported myTest components use a slightly warmer dark palette; keep them readable
+   inside the finalToday slate shell and on small screens */
+[dir='rtl'] .studio-root,
+[dir='ltr'] .studio-root {
+  max-width: 100%;
+}
+@media (max-width: 640px) {
+  .console-panel,
+  .console-subpanel {
+    border-radius: 0.75rem;
+  }
+}

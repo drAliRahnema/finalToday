@@ -1,35 +1,23 @@
 import { useRef, useState } from 'react';
 import {
-  Activity,
-  BarChart3,
-  BookOpen,
+  BookMarked,
   BrainCircuit,
   Check,
-  Clock3,
-  Cpu,
+  Database,
   Eye,
-  FlaskConical,
   Globe2,
-  HardDrive,
+  Layers,
   Menu,
   Palette as PaletteIcon,
   Server,
-  Sparkles,
   X,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { PALETTES, COLORBLIND_SVG_FILTERS } from '../lib/a11y';
+import { NAV_GROUPS } from '../lib/nav';
+import { useStudio } from '../studio/StudioContext';
 import type { PaletteMode, SimulationFilter, TabId } from '../types';
 import { Badge, Button, cx } from './ui';
-
-const TABS: { id: TabId; key: string; icon: typeof FlaskConical; badge?: string }[] = [
-  { id: 'playground', key: 'nav_playground', icon: FlaskConical },
-  { id: 'benchmark', key: 'nav_benchmark', icon: BarChart3, badge: '25' },
-  { id: 'architecture', key: 'nav_architecture', icon: Cpu },
-  { id: 'findings', key: 'nav_findings', icon: Activity },
-  { id: 'history', key: 'nav_history', icon: Clock3 },
-  { id: 'guide', key: 'nav_guide', icon: BookOpen },
-];
 
 export function Header({
   activeTab,
@@ -39,6 +27,7 @@ export function Header({
   onTab: (tab: TabId) => void;
 }) {
   const { lang, setLang, t, a11y, setA11y, models, modelsLoading, health, healthError, activeModelId, setActiveModelId, palette } = useApp();
+  const { openModelManager, openDatasetManager, openGlossary } = useStudio();
   const accessButton = useRef<HTMLButtonElement>(null);
   const menuButton = useRef<HTMLButtonElement>(null);
   const [showA11y, setShowA11y] = useState(false);
@@ -156,6 +145,38 @@ export function Header({
               {activeModel?.loaded && (
                 <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" title="model loaded" />
               )}
+            </div>
+
+            {/* studio quick actions */}
+            <div className="hidden sm:flex items-center gap-1">
+              <button
+                type="button"
+                onClick={openGlossary}
+                title={t('studio_glossary')}
+                aria-label={t('studio_glossary')}
+                className="inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/80 px-2 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-800 hover:text-white cursor-pointer"
+              >
+                <BookMarked className="w-3.5 h-3.5 text-indigo-300" />
+                <span className="hidden xl:inline">{t('studio_glossary')}</span>
+              </button>
+              <button
+                type="button"
+                onClick={openModelManager}
+                title={t('studio_models')}
+                aria-label={t('studio_models')}
+                className="hidden lg:inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/80 px-2 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-800 hover:text-white cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5 text-indigo-300" />
+              </button>
+              <button
+                type="button"
+                onClick={openDatasetManager}
+                title={t('studio_datasets')}
+                aria-label={t('studio_datasets')}
+                className="hidden lg:inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/80 px-2 py-1.5 text-xs font-semibold text-slate-300 transition hover:bg-slate-800 hover:text-white cursor-pointer"
+              >
+                <Database className="w-3.5 h-3.5 text-indigo-300" />
+              </button>
             </div>
 
             {/* accessibility menu */}
@@ -277,67 +298,85 @@ export function Header({
           </div>
         </div>
 
-        {/* desktop tab nav */}
-        <nav className="hidden lg:flex items-center gap-1 py-2 border-t border-slate-800/60 overflow-x-auto no-scrollbar">
-          {TABS.map((item) => {
-            const Icon = item.icon;
-            const active = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                aria-current={active ? 'page' : undefined}
-                onClick={() => onTab(item.id)}
-                className={cx(
-                  'flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold transition whitespace-nowrap cursor-pointer border',
-                  active
-                    ? 'bg-indigo-600/15 text-indigo-200 border-indigo-500/40 shadow-sm'
-                    : 'text-slate-400 hover:text-slate-200 hover:bg-slate-900/80 border-transparent',
-                )}
-              >
-                <Icon className={cx('w-4 h-4', active ? 'text-indigo-300' : 'text-slate-500')} />
-                {t(item.key)}
-                {item.badge && (
-                  <span aria-hidden="true" className={cx('rounded-full px-1.5 py-0.5 text-[10px] leading-none', active ? 'bg-indigo-500/25 text-indigo-200' : 'bg-slate-800 text-slate-400')}>
-                    {item.badge}
-                  </span>
-                )}
-              </button>
-            );
-          })}
-          <span className="ms-auto hidden xl:inline-flex items-center gap-2 text-[10px] text-slate-500">
-            <HardDrive className="w-3 h-3" />
-            {healthError ? t('status_down') : health ? `${health.device} · ${health.models_cached.length} ${isFa ? 'مدل محلی' : 'cached'} · ${health.jobs} ${isFa ? 'اجرا' : 'runs'}` : t('status_checking')}
-            <Sparkles className="w-3 h-3 text-amber-400" />
-          </span>
-        </nav>
-
         {/* mobile nav drawer */}
         {showMobileNav && (
-          <nav className="lg:hidden grid grid-cols-2 gap-1.5 py-3 border-t border-slate-800/60 max-h-[70dvh] overflow-auto">
-            {TABS.map((item) => {
-              const Icon = item.icon;
-              const active = activeTab === item.id;
-              return (
+          <div className="lg:hidden border-t border-slate-800/60 py-3 max-h-[72dvh] overflow-y-auto space-y-4">
+            {NAV_GROUPS.map((group) => (
+              <div key={group.id} className="space-y-1.5">
+                <div className="px-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                  {t(group.labelKey)}
+                </div>
+                <nav className="grid grid-cols-2 gap-1.5" aria-label={t(group.labelKey)}>
+                  {group.items.map((item) => {
+                    const Icon = item.icon;
+                    const active = activeTab === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-current={active ? 'page' : undefined}
+                        onClick={() => {
+                          onTab(item.id);
+                          setShowMobileNav(false);
+                        }}
+                        className={cx(
+                          'flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold border',
+                          active
+                            ? 'bg-indigo-600/15 text-indigo-200 border-indigo-500/40'
+                            : 'text-slate-400 bg-slate-900/60 border-slate-800',
+                        )}
+                      >
+                        <Icon className="w-4 h-4 shrink-0" />
+                        <span className="truncate">{t(item.labelKey)}</span>
+                      </button>
+                    );
+                  })}
+                </nav>
+              </div>
+            ))}
+
+            <div className="space-y-1.5 pt-2 border-t border-slate-800/60">
+              <div className="px-1 text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                {t('studio_catalog')}
+              </div>
+              <div className="grid grid-cols-3 gap-1.5">
                 <button
-                  key={item.id}
-                  aria-current={active ? 'page' : undefined}
+                  type="button"
                   onClick={() => {
-                    onTab(item.id);
                     setShowMobileNav(false);
+                    openModelManager();
                   }}
-                  className={cx(
-                    'flex items-center gap-2 px-3 py-2 rounded-xl text-xs font-semibold border',
-                    active
-                      ? 'bg-indigo-600/15 text-indigo-200 border-indigo-500/40'
-                      : 'text-slate-400 bg-slate-900/60 border-slate-800',
-                  )}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/60 px-2 py-1.5 text-[11px] font-semibold text-slate-300"
                 >
-                  <Icon className="w-4 h-4" />
-                  {t(item.key)}
+                  <Layers className="w-3.5 h-3.5" />
+                  {t('studio_models')}
                 </button>
-              );
-            })}
-            <div className="col-span-2 flex items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileNav(false);
+                    openDatasetManager();
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/60 px-2 py-1.5 text-[11px] font-semibold text-slate-300"
+                >
+                  <Database className="w-3.5 h-3.5" />
+                  {t('studio_datasets')}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowMobileNav(false);
+                    openGlossary();
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900/60 px-2 py-1.5 text-[11px] font-semibold text-slate-300"
+                >
+                  <BookMarked className="w-3.5 h-3.5" />
+                  {t('studio_glossary')}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2 pt-2 border-t border-slate-800/60">
               <span className="text-[11px] text-slate-400">{t('model')}:</span>
               <select
                 aria-label={t('model')}
@@ -350,8 +389,8 @@ export function Header({
                 {modelOptions}
               </select>
             </div>
-            <p className="col-span-2 text-xs text-slate-300">{t('local_hint')}</p>
-          </nav>
+            <p className="text-xs text-slate-300">{t('local_hint')}</p>
+          </div>
         )}
       </div>
       {filterMatrix && (

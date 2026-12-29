@@ -295,7 +295,18 @@ export interface Findings {
   source_dir: string;
 }
 
-export type TabId = 'playground' | 'benchmark' | 'architecture' | 'findings' | 'history' | 'guide';
+export type TabId =
+  | 'playground'
+  | 'benchmark'
+  | 'generation'
+  | 'architecture'
+  | 'stress'
+  | 'findings'
+  | 'insights'
+  | 'imozuru'
+  | 'proposal'
+  | 'history'
+  | 'guide';
 
 export interface JumpTarget {
   tab: TabId;
