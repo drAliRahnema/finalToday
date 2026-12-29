@@ -18,6 +18,7 @@ from typing import Any
 from app.config import PROJECT_DIR
 from app.stats import (
     bootstrap_ci,
+    budget_order_stability,
     config_fingerprint,
     holm_bonferroni,
     paired_wilcoxon_greater,
@@ -196,6 +197,56 @@ def to_markdown(rows: list[dict[str, Any]]) -> str:
     return "\n".join(lines)
 
 
+def budget_stability(
+    rows: list[dict[str, Any]], base_budget: float = 0.2, metric: str = "spearman_mean"
+) -> list[dict[str, Any]]:
+    """X5 budget-fraction order stability across summary rows (myTest best practice)."""
+    groups: dict[tuple[str, ...], dict[str, Any]] = {}
+    for row in rows:
+        controls = {key: value for key, value in row["controls"].items() if key != "frac"}
+        key = (
+            row["profile"], row["model"], row["snapshot"], row["code_sha256"],
+            row["dtype"], str(row["chat_template"]), json.dumps(controls, sort_keys=True),
+        )
+        frac = float(row["controls"]["frac"])
+        scores = {
+            method["name"]: float(method[metric])
+            for method in row["methods"]
+            if method.get("spearman_n", 0) > 0
+            and isinstance(method.get(metric), (int, float))
+            and math.isfinite(method[metric])
+        }
+        group = groups.setdefault(key, {
+            "profile": row["profile"], "model": row["model"], "controls": controls, "scores": {},
+        })
+        group["scores"][frac] = scores
+    out: list[dict[str, Any]] = []
+    for group in groups.values():
+        if len(group["scores"]) < 2:
+            continue
+        result = budget_order_stability(group["scores"], base_budget=base_budget)
+        result.update({"profile": group["profile"], "model": group["model"], "controls": group["controls"]})
+        out.append(result)
+    return sorted(out, key=lambda item: (item["profile"], item["model"], json.dumps(item["controls"], sort_keys=True)))
+
+
+def to_x5_markdown(rows: list[dict[str, Any]]) -> str:
+    lines = [
+        "| مدل و تنظیمات | بودجهٔ پایه | بودجه‌ها و ρ ترتیب | میانهٔ ρ |",
+        "| --- | ---: | --- | ---: |",
+    ]
+    for row in rows:
+        detail = ", ".join(
+            f"{item['budget_percent']:g}%: {item['spearman_order_vs_base']:.3f}"
+            for item in row["by_budget"]
+        )
+        lines.append(
+            f"| {row['model']} (`{row['profile']}`, `{json.dumps(row['controls'], sort_keys=True)}`) | "
+            f"{row['budget_percent']:g}% | {detail} | {row['mean_order_stability_rho']:.3f} |"
+        )
+    return "\n".join(lines)
+
+
 def _finite(value: Any) -> float | None:
     if isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value):
         return float(value)
@@ -244,6 +295,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--profile", default="standard", help="Use 'all' to list all profiles separately")
     parser.add_argument("--markdown", action="store_true", help="Print a Markdown summary table")
     parser.add_argument("--json", action="store_true", help="Print the full summary as JSON")
+    parser.add_argument("--x5", action="store_true", help="X5 budget-fraction method-order stability")
     parser.add_argument("--csv", type=Path, default=None, help="Write per-method statistics CSV")
     args = parser.parse_args(argv)
 
@@ -253,6 +305,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.csv:
         write_method_csv(rows, args.csv)
+    stability = budget_stability(rows) if args.x5 else None
+    if args.x5:
+        if args.json:
+            print(json.dumps({"budget_stability": stability}, ensure_ascii=False, indent=2, allow_nan=False, default=str))
+        else:
+            print(to_x5_markdown(stability or []))
+        return 0 if stability else 1
     if args.json:
         def safe(value: Any) -> Any:
             if isinstance(value, float) and not math.isfinite(value):

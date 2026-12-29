@@ -333,6 +333,78 @@ def partial_spearman_rank(
     return max(-1.0, min(1.0, num / denom))
 
 
+def spearman_rank(a: Sequence[float], b: Sequence[float]) -> float:
+    """Spearman rank correlation from fractional ranks (0.0 for degenerate input)."""
+    if len(a) != len(b) or len(a) < 3:
+        return 0.0
+    ra = fractional_ranks(a)
+    rb = fractional_ranks(b)
+    n = len(ra)
+    mean_a = sum(ra) / n
+    mean_b = sum(rb) / n
+    num = den_a = den_b = 0.0
+    for x, y in zip(ra, rb):
+        dx = x - mean_a
+        dy = y - mean_b
+        num += dx * dy
+        den_a += dx * dx
+        den_b += dy * dy
+    denom = math.sqrt(den_a * den_b)
+    if denom <= 1e-12:
+        return 0.0
+    return max(-1.0, min(1.0, num / denom))
+
+
+def budget_order_stability(
+    scores_by_budget: Mapping[float, Mapping[str, float]],
+    base_budget: float = 0.2,
+    top_n: int = 3,
+) -> dict[str, Any]:
+    """X5 budget-fraction order stability (myTest ``runX5BudgetSensitivityStability``).
+
+    ``scores_by_budget`` maps a keep fraction to method scores (e.g. mean
+    Spearman rho).  The order of common methods at every fraction is compared
+    with the order at ``base_budget`` using Spearman correlation.
+    """
+    budgets = sorted(float(frac) for frac in scores_by_budget
+                     if isinstance(frac, (int, float)) and not isinstance(frac, bool)
+                     and math.isfinite(float(frac)))
+    if not budgets:
+        return {"base_budget": None, "budget_percent": None, "by_budget": [],
+                "mean_order_stability_rho": 1.0}
+    base = float(base_budget) if float(base_budget) in budgets else budgets[0]
+    common = set(scores_by_budget[budgets[0]])
+    for frac in budgets[1:]:
+        common &= set(scores_by_budget[frac])
+    common_names = sorted(
+        name for name in common
+        if all(math.isfinite(float(scores_by_budget[frac][name])) for frac in budgets)
+    )
+    vectors: dict[float, list[float]] = {
+        frac: [float(scores_by_budget[frac][name]) for name in common_names]
+        for frac in budgets
+    }
+    base_vec = vectors[base]
+    by_budget: list[dict[str, Any]] = []
+    for frac in budgets:
+        rho = 1.0 if frac == base else spearman_rank(base_vec, vectors[frac])
+        ranked = sorted(common_names, key=lambda name: (-float(scores_by_budget[frac][name]), name))
+        by_budget.append({
+            "budget": frac,
+            "budget_percent": round(frac * 100.0, 6),
+            "spearman_order_vs_base": round(rho, 4),
+            "top": ranked[:top_n],
+        })
+    non_base = [item["spearman_order_vs_base"] for item in by_budget if item["budget"] != base]
+    mean_rho = sum(non_base) / len(non_base) if non_base else 1.0
+    return {
+        "base_budget": base,
+        "budget_percent": round(base * 100.0, 6),
+        "by_budget": by_budget,
+        "mean_order_stability_rho": round(mean_rho, 4),
+    }
+
+
 def config_fingerprint(
     model_id: str,
     *,

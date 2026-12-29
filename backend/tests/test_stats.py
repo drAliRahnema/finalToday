@@ -12,6 +12,7 @@ from app.engine.kv_cache import KVCache
 from app.engine.methods import rank_metrics
 from app.stats import (
     bootstrap_ci,
+    budget_order_stability,
     config_fingerprint,
     fractional_ranks,
     holm_bonferroni,
@@ -21,6 +22,7 @@ from app.stats import (
     rank_r2,
     sanity_verdict,
     select_token_groups,
+    spearman_rank,
 )
 
 
@@ -91,6 +93,25 @@ def test_rank_r2_and_partial_spearman() -> None:
     assert 0.0 <= rank_r2(y, [noise]) <= 1.0
     assert abs(partial_spearman_rank(y, x, [x])) < 0.1
     assert partial_spearman_rank(y, x, [noise]) > 0.8
+
+
+def test_spearman_and_x5_budget_stability() -> None:
+    assert spearman_rank([1.0, 2.0, 3.0], [2.0, 4.0, 6.0]) == pytest.approx(1.0)
+    assert spearman_rank([1.0, 2.0, 3.0], [3.0, 2.0, 1.0]) == pytest.approx(-1.0)
+    assert spearman_rank([1.0, 1.0, 1.0], [1.0, 2.0, 3.0]) == 0.0
+    by_budget = {
+        0.2: {"a": 0.9, "b": 0.5, "c": 0.1},
+        0.35: {"a": 0.9, "b": 0.4, "c": 0.1},
+        0.5: {"a": 0.1, "b": 0.5, "c": 0.9},
+    }
+    report = budget_order_stability(by_budget, base_budget=0.2, top_n=2)
+    assert report["budget_percent"] == 20.0
+    assert report["by_budget"][0]["spearman_order_vs_base"] == 1.0
+    assert report["by_budget"][1]["spearman_order_vs_base"] == pytest.approx(1.0)
+    assert report["by_budget"][2]["spearman_order_vs_base"] == pytest.approx(-1.0)
+    assert report["by_budget"][0]["top"] == ["a", "b"]
+    assert report["mean_order_stability_rho"] == pytest.approx(0.0)
+    assert budget_order_stability({})["by_budget"] == []
 
 
 def test_config_fingerprint_is_stable_and_readable() -> None:

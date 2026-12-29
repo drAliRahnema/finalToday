@@ -46,7 +46,7 @@
 
 ## سینک با بهترین‌روش‌های `myTest`
 
-نسخهٔ مرجع `myTest` در `origin/main`، شناسهٔ `2e4b540602dcd5a5b011cc7666fd21dfef743d47` است. اصلاحات عملی این نسخه به `finalToday` منتقل شد:
+نسخهٔ مرجع `myTest` در `origin/main`، شناسهٔ `1c4bef1af682007fe35a75d95a5c4cee278b912c` است. اصلاحات عملی این نسخه به `finalToday` منتقل شد:
 
 | بهترین‌روش در `myTest` | جایگاه در `finalToday` | آزمون |
 | --- | --- | --- |
@@ -56,5 +56,8 @@
 | حکم آماری: ویلکاکسون زوجی، تصحیح هولم، بوت‌استرپ، $R^2$ رتبه‌ای، اسپیرمن جزئی و گروه‌بندی بذردار | `app/stats.py` (پورت `statisticalVerdictEngine.ts`) | `tests/test_stats.py` |
 | خلاصه‌آماری با بازهٔ اطمینان و مقایسهٔ زوجی در برابر `random` | `summarize_results.py` (ستون‌های CI و `*_vs_random_*` و `p_holm`) | `tests/test_experiments.py::test_real_engine_with_tiny_cpu_model` |
 | اثر انگشت تنظیمات برای بازتولیدپذیری | `config_fingerprint` در `app/stats.py` و ردیف `fingerprint` در خلاصهٔ JSON | `tests/test_stats.py::test_config_fingerprint_is_stable_and_readable` |
+| برش از چپ و کف `1e-30` در واگرایی | `run_measurement` (برش `ids[:, -max_tokens:]`) و `divergence_rows` (از قبل هم‌سان بودند) | `tests/test_engine_unit.py` و `tests/test_protocol_v2.py` |
+| X5 پایداری ترتیب روش‌ها در بودجه‌های مختلف | `budget_order_stability` در `app/stats.py` و `budget_stability`/`--x5` در `summarize_results.py` | `tests/test_stats.py::test_spearman_and_x5_budget_stability` و `tests/test_experiments.py::test_x5_budget_stability_across_fractions` |
+| کنترل خنثی میانگین embedding | `mean_embedding_control` و `neutral_embedding_audit` در `app/engine/controls.py` | `tests/test_controls.py` |
 
 بهترین‌روش‌های `myTest` که به‌دلیل تفاوت بنیادی موتور شبیه‌سازی TypeScript با استنتاج پایتونی قابل انتقال مستقیم نبودند، وارد نشدند: شبیه‌سازی روش‌های ۲۵گانه با بذر مصنوعی، قاعدهٔ حداقل افق ۴ برای `EOS` (پروتکل این پروژه `m_eff` را در نخستین `EOS` متوقف می‌کند) و بازآزمایی کش `use_cache` که جای خود را به آزمون‌های `capture_layers`/`KVCache` و `reference_ch4.py` داده است. داده‌های ساختگی و مقادیر نمونهٔ جایگزین نیز وارد این پروژه نشده‌اند.

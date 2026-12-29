@@ -315,6 +315,32 @@ def test_real_engine_with_tiny_cpu_model(tmp_path: Path, monkeypatch: pytest.Mon
     assert output.read_bytes() == original
 
 
+def test_x5_budget_stability_across_fractions() -> None:
+    from summarize_results import budget_stability
+
+    def row(frac: float, method_scores: dict[str, float]) -> dict[str, object]:
+        return {
+            "profile": "grid", "model": MODEL, "snapshot": "snap", "code_sha256": "code",
+            "dtype": "bfloat16", "chat_template": True,
+            "controls": cli.DEFAULTS | {"frac": frac, "m": 12},
+            "methods": [
+                {"name": name, "spearman_n": 4, "spearman_mean": score}
+                for name, score in method_scores.items()
+            ] + [{"name": "full_kv", "spearman_n": 0, "spearman_mean": 0.0}],
+        }
+
+    rows = [
+        row(0.2, {"h2o": 0.5, "snapkv": 0.3}), row(0.4, {"h2o": 0.6, "snapkv": 0.2}),
+        row(0.8, {"h2o": 0.2, "snapkv": 0.6}),
+    ]
+    report, = budget_stability(rows, base_budget=0.2)
+    assert report["model"] == MODEL and report["budget_percent"] == 20.0
+    assert len(report["by_budget"]) == 3
+    assert report["by_budget"][0]["spearman_order_vs_base"] == 1.0
+    assert report["mean_order_stability_rho"] == pytest.approx(0.0)
+    assert budget_stability(rows[:1]) == []
+
+
 def test_summary_separates_controls_and_provenance() -> None:
     """Different settings on the same item are not independent replicates."""
     from summarize_results import _group_key
