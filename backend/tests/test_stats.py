@@ -9,10 +9,12 @@ import torch
 from scipy.stats import rankdata
 
 from app.engine.kv_cache import KVCache
+from app.engine.kv_methods.base import EvictionMethod, LayerContext
 from app.engine.methods import rank_metrics
 from app.stats import (
     bootstrap_ci,
     budget_order_stability,
+    compare_policy_vs_random,
     config_fingerprint,
     fractional_ranks,
     holm_bonferroni,
@@ -93,6 +95,47 @@ def test_rank_r2_and_partial_spearman() -> None:
     assert 0.0 <= rank_r2(y, [noise]) <= 1.0
     assert abs(partial_spearman_rank(y, x, [x])) < 0.1
     assert partial_spearman_rank(y, x, [noise]) > 0.8
+
+
+def test_compare_policy_vs_random_contract() -> None:
+    empty = compare_policy_vs_random([], [])
+    assert empty["n"] == 0 and empty["p"] == 1.0 and math.isnan(empty["ci"]["mean"])
+    result = compare_policy_vs_random([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0])
+    assert result["n"] == 4
+    assert result["diff_mean"] == pytest.approx(4.0)
+    assert result["p"] < 0.1 and result["ci"]["lo"] <= 4.0 <= result["ci"]["hi"]
+    skipped = compare_policy_vs_random([1.0, float("nan"), 3.0], [2.0, 4.0, float("inf")])
+    assert skipped["n"] == 1 and skipped["diff_mean"] == pytest.approx(1.0)
+
+
+def test_base_determinism_contracts() -> None:
+    scores = np.zeros((2, 10, 4), dtype=np.float32)
+    attn = np.zeros((2, 10, 10), dtype=np.float32)
+    ctx = LayerContext(
+        seq_len=10, num_heads=2, head_dim=4, keys=scores, queries=scores, attn=attn,
+        budget=5, sink_tokens=4,
+    )
+    protected = ctx.protected(recent=4)
+    assert protected.sum() == 5
+    assert protected[[0, 1, 2, 3, 9]].all() and not protected[8]
+
+    tie = EvictionMethod._topk_mask(np.array([1.0, 5.0, 5.0, 5.0, 2.0]), 2)
+    assert tie.tolist() == [False, True, True, False, False]
+
+    small = LayerContext(
+        seq_len=5, num_heads=2, head_dim=4, keys=np.zeros((2, 5, 4), dtype=np.float32),
+        queries=np.zeros((2, 5, 4), dtype=np.float32), attn=np.zeros((2, 5, 5), dtype=np.float32),
+        budget=3,
+    )
+    per_head = np.array([[False, False, True, False, False], [False, True, False, False, False]])
+    projected = EvictionMethod._project_heads(
+        small, per_head, np.array([0.1, 0.2, 0.9, 0.8, 0.7]),
+        np.array([True, False, False, False, False]),
+    )
+    assert projected.tolist() == [True, True, True, False, False]
+
+    constant = rank_metrics(np.ones(12), np.arange(12, dtype=float), 0.2, sink=4)
+    assert constant["spearman"] is None and constant["kendall"] is None
 
 
 def test_spearman_and_x5_budget_stability() -> None:

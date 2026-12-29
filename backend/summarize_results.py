@@ -19,6 +19,7 @@ from app.config import PROJECT_DIR
 from app.stats import (
     bootstrap_ci,
     budget_order_stability,
+    compare_policy_vs_random,
     config_fingerprint,
     holm_bonferroni,
     paired_wilcoxon_greater,
@@ -89,22 +90,18 @@ def build(root: Path, profile: str | None) -> list[dict[str, Any]]:
             kendall = _nums(picks, "kendall", require_scores=True)
             jaccard = _nums(picks, "jaccard")
             kept = _nums(picks, "kept_count")
-            kl_diffs, nll_diffs = [], []
+            kl_policy, kl_random, nll_policy, nll_random = [], [], [], []
             for rows_by_name in per_item:
                 ref = rows_by_name.get("random")
                 cur = rows_by_name.get(name)
                 if not ref or not cur:
                     continue
-                if math.isfinite(cur["kl_remove"]) and math.isfinite(ref["kl_remove"]):
-                    kl_diffs.append(float(ref["kl_remove"]) - float(cur["kl_remove"]))
-                if math.isfinite(cur["delta_nll"]) and math.isfinite(ref["delta_nll"]):
-                    nll_diffs.append(float(ref["delta_nll"]) - float(cur["delta_nll"]))
-            kl_vs_random = {'n': len(kl_diffs), 'diff_mean': _mean(kl_diffs),
-                            'ci': bootstrap_ci(kl_diffs),
-                            'p': paired_wilcoxon_greater(kl_diffs, [0.0] * len(kl_diffs))}
-            nll_vs_random = {'n': len(nll_diffs), 'diff_mean': _mean(nll_diffs),
-                             'ci': bootstrap_ci(nll_diffs),
-                             'p': paired_wilcoxon_greater(nll_diffs, [0.0] * len(nll_diffs))}
+                kl_policy.append(float(cur["kl_remove"]))
+                kl_random.append(float(ref["kl_remove"]))
+                nll_policy.append(float(cur["delta_nll"]))
+                nll_random.append(float(ref["delta_nll"]))
+            kl_vs_random = compare_policy_vs_random(kl_policy, kl_random, seed=42)
+            nll_vs_random = compare_policy_vs_random(nll_policy, nll_random, seed=42)
             method_stats.append(
                 {
                     "name": name,

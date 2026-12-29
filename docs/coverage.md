@@ -46,7 +46,7 @@
 
 ## سینک با بهترین‌روش‌های `myTest`
 
-نسخهٔ مرجع `myTest` در `origin/main`، شناسهٔ `1c4bef1af682007fe35a75d95a5c4cee278b912c` است. اصلاحات عملی این نسخه به `finalToday` منتقل شد:
+نسخهٔ مرجع `myTest` در `origin/main`، شناسهٔ `84ab5b5d93396c1cbb3b6c215a038ba3bc54546c` است. اصلاحات عملی این نسخه به `finalToday` منتقل شد:
 
 | بهترین‌روش در `myTest` | جایگاه در `finalToday` | آزمون |
 | --- | --- | --- |
@@ -59,5 +59,7 @@
 | برش از چپ و کف `1e-30` در واگرایی | `run_measurement` (برش `ids[:, -max_tokens:]`) و `divergence_rows` (از قبل هم‌سان بودند) | `tests/test_engine_unit.py` و `tests/test_protocol_v2.py` |
 | X5 پایداری ترتیب روش‌ها در بودجه‌های مختلف | `budget_order_stability` در `app/stats.py` و `budget_stability`/`--x5` در `summarize_results.py` | `tests/test_stats.py::test_spearman_and_x5_budget_stability` و `tests/test_experiments.py::test_x5_budget_stability_across_fractions` |
 | کنترل خنثی میانگین embedding | `mean_embedding_control` و `neutral_embedding_audit` در `app/engine/controls.py` | `tests/test_controls.py` |
+| مقایسهٔ زوجی مشترک سیاست با خط مبنای `random` (`84ab5b5`) | `compare_policy_vs_random` در `app/stats.py` و استفاده در `summarize_results.py` | `tests/test_stats.py::test_compare_policy_vs_random_contract` و `tests/test_experiments.py` |
+| تثبیت قطعیت `base.py` و `rank_metrics` (الهام‌گرفته از `FINAL_TODAY_BASE_DETERMINISM` در `84ab5b5`) | `LayerContext.protected`، `EvictionMethod._topk_mask`، `EvictionMethod._project_heads` و `rank_metrics` | `tests/test_stats.py::test_base_determinism_contracts` |
 
 بهترین‌روش‌های `myTest` که به‌دلیل تفاوت بنیادی موتور شبیه‌سازی TypeScript با استنتاج پایتونی قابل انتقال مستقیم نبودند، وارد نشدند: شبیه‌سازی روش‌های ۲۵گانه با بذر مصنوعی، قاعدهٔ حداقل افق ۴ برای `EOS` (پروتکل این پروژه `m_eff` را در نخستین `EOS` متوقف می‌کند) و بازآزمایی کش `use_cache` که جای خود را به آزمون‌های `capture_layers`/`KVCache` و `reference_ch4.py` داده است. داده‌های ساختگی و مقادیر نمونهٔ جایگزین نیز وارد این پروژه نشده‌اند.

@@ -405,6 +405,39 @@ def budget_order_stability(
     }
 
 
+def compare_policy_vs_random(
+    policy_damages: Sequence[float],
+    random_damages: Sequence[float],
+    seed: int = 42,
+    bootstrap_resamples: int = 1000,
+) -> dict[str, Any]:
+    """Paired comparison of policy damage against the ``random`` baseline.
+
+    Matches ``comparePolicyVsRandom`` in myTest commit ``84ab5b5``: positive
+    ``diff_mean`` means the policy has lower damage than the random baseline;
+    non-finite pairs are skipped and an empty pair list returns ``p=1``.
+    """
+    n_pairs = min(len(policy_damages), len(random_damages))
+    diffs: list[float] = []
+    for i in range(n_pairs):
+        p = float(policy_damages[i])
+        r = float(random_damages[i])
+        if math.isfinite(p) and math.isfinite(r):
+            diffs.append(r - p)
+    if not diffs:
+        return {
+            "n": 0, "diff_mean": 0.0,
+            "ci": bootstrap_ci([], B=bootstrap_resamples, seed=seed),
+            "p": 1.0,
+        }
+    return {
+        "n": len(diffs),
+        "diff_mean": sum(diffs) / len(diffs),
+        "ci": bootstrap_ci(diffs, B=bootstrap_resamples, seed=seed),
+        "p": paired_wilcoxon_greater(diffs, [0.0] * len(diffs)),
+    }
+
+
 def config_fingerprint(
     model_id: str,
     *,
@@ -416,7 +449,7 @@ def config_fingerprint(
     budget_percent: float | None = None,
     seed: int = 1234,
     dtype: str = "bfloat16",
-    engine_version: str = "2.0.0",
+    engine_version: str = "v4.6-finalToday",
 ) -> dict[str, Any]:
     """Compact reproducibility fingerprint (Article IV style) for a measurement."""
     short_model = model_id.split("/")[-1]
