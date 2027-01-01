@@ -51,6 +51,15 @@ python -B run_experiments.py --profile smoke --models Qwen/Qwen3-0.6B --indices 
 
 برای اجرای ترتیبی مراجع، `standard`، `grid` و خروجی نهایی، اسکریپت `backend/run_all_experiments.sh` آماده است؛ جزئیات گزینه‌ها و محدودیت مدل‌های ناموجود در [راهنمای اجرا](docs/usage.md) و [گزارش وضعیت](docs/results.md) آمده است. برای مقایسهٔ لاجیت‌های موتور با Transformers روی وزن‌های واقعی محلی نیز `backend/verify_models.py` وجود دارد.
 
+### گونه‌های GPT فصل چهارم
+
+هشت گونهٔ معماری از کدهای فصل چهارم `LLMs-from-scratch` در [backend/app/engine/gpt_variants.py](backend/app/engine/gpt_variants.py) پیاده شده‌اند: `mha`، `gqa`، `mla`، `swa`، `moe`، `ffn`، `dsa` و `kv_sharing`. همه یک مدل پایهٔ GPT دارند و هر گونه فقط یک جزء را عوض می‌کند. برنامهٔ [backend/run_gpt_variants_suite.py](backend/run_gpt_variants_suite.py) همهٔ آزمایش‌های پروژه را به ترتیب روی این گونه‌ها و با مجموعه‌دادهٔ کامل اجرا می‌کند و در پایان یک گزارش تحلیلی Markdown می‌سازد. جزئیات در [راهنمای گونه‌ها](docs/gpt_variants.md) آمده است.
+
+```bash
+cd backend
+python -B run_gpt_variants_suite.py --phases all --resume
+```
+
 ### اجرای تعاملی در مرورگر
 
 در همان محیط از پوشهٔ `backend`، سرور را با `./run.sh --reload` راه‌اندازی کنید. مستندات API در `http://localhost:8010/api/docs` در دسترس است. برای انتخاب دستگاه، `FINAL_TODAY_DEVICE` را پیش از راه‌اندازی تنظیم کنید؛ در حالت `auto` برنامه در صورت دسترسی به CUDA از `cuda:0` و در غیر این صورت از CPU استفاده می‌کند.

@@ -41,6 +41,9 @@ class KVCache:
     # ------------------------------------------------------------------ reset
     def reset(self):
         self.hybrid_state: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
+        # Per-layer side buffers that are not K/V (DSA keeps the raw attention
+        # input there for its lightning indexer).  Keyed by layer index.
+        self.extra: dict[int, torch.Tensor] = {}
         self._capacity = 0
         self.cache_k: list[torch.Tensor | None] = [None] * self.n_layers
         self.cache_v: list[torch.Tensor | None] = [None] * self.n_layers
@@ -95,6 +98,9 @@ class KVCache:
         self.ptr_cur = keep
         if self.pos is not None:
             self.pos = self.pos[:, overflow:].clone() if self.pos.shape[1] > overflow else None
+        for layer, buf in list(self.extra.items()):
+            if buf is not None and buf.dim() >= 2 and buf.shape[1] == n:
+                self.extra[layer] = buf[:, overflow:].clone()
 
     def _ensure(self, layer_idx: int, k_new: torch.Tensor):
         B, H, T, D = k_new.shape
@@ -171,4 +177,7 @@ class KVCache:
             self.cache_v[l][:, :, : keep.numel()] = self.cache_v[l][:, :, keep].clone()
         if self.pos is not None:
             self.pos = self.pos[:, keep].clone()
+        for layer, buf in list(self.extra.items()):
+            if buf is not None and buf.dim() >= 2 and buf.shape[1] == self.ptr_cur:
+                self.extra[layer] = buf[:, keep].clone()
         self.ptr_cur = int(keep.numel())
